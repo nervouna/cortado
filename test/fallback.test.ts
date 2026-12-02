@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { renderPost } from "../src/content.js";
 import { fetchFallback } from "../src/fallback.js";
+import { SERVER_VERSION } from "../src/meta.js";
 
 const raw = {
   type: "status",
@@ -46,7 +47,13 @@ describe("FxTwitter single-post fallback", () => {
     expect(fetcher).toHaveBeenCalledOnce();
     expect(fetcher).toHaveBeenCalledWith(
       "https://api.fxtwitter.com/2/status/123",
-      expect.objectContaining({ headers: { Accept: "application/json" }, redirect: "manual" }),
+      expect.objectContaining({
+        headers: {
+          Accept: "application/json",
+          "User-Agent": `Cortado/${SERVER_VERSION} (+https://github.com/nervouna/cortado)`,
+        },
+        redirect: "manual",
+      }),
     );
     const markdown = renderPost(result);
     for (const expected of [
@@ -68,12 +75,14 @@ describe("FxTwitter single-post fallback", () => {
   });
 
   it.each([
-    [401, {}, /protected or access/],
+    [401, {}, /rejected the request \(status 401\)/],
+    [403, {}, /rejected the request \(status 403\)/],
+    [403, { type: "tombstone", reason: "private" }, /post is protected/],
     [404, { reason: "deleted" }, /was deleted/],
     [404, {}, /deleted or does not exist/],
     [429, {}, /rate limited/],
     [500, {}, /could not return/],
-    [200, { ...raw, author: { protected: true } }, /protected or access/],
+    [200, { ...raw, author: { protected: true } }, /post is protected/],
     [200, { ...raw, id: "wrong" }, /could not return/],
     [200, { type: "tombstone", reason: "suspended" }, /unavailable/],
   ] as const)("explains provider outcome %s", async (code, status, message) => {

@@ -80,23 +80,20 @@ The [launch issue](https://github.com/nervouna/cortado/issues/1) tracks the firs
 
 1. Set `PUBLIC_ORIGIN` in [wrangler.jsonc](wrangler.jsonc) to the HTTPS origin for your Worker, without a trailing slash. The default uses `workers.dev`. For a custom domain, bind it to the Worker in Cloudflare and set `PUBLIC_ORIGIN` to that domain.
 2. Review `DAILY_BUDGET_CENTS` in the same file. The default is 200 US cents per UTC day. Set it to `0` to disable new paid reads. Cached results remain available.
-3. Sign in to the target Cloudflare account and deploy:
+3. Prepare the Worker secrets. Generate an owner password of at least 16 characters and obtain an app-only bearer token from a funded X developer app. For the first deployment, put `OAUTH_OWNER_PASSWORD` and `X_BEARER_TOKEN` in an ignored `.env.production` file. Wrangler uploads the values as encrypted secrets. [Cloudflare Worker secrets](https://developers.cloudflare.com/workers/configuration/secrets/)
+
+4. Sign in to the target Cloudflare account and deploy from the branch with the deployment PR:
 
    ```sh
    npx wrangler login
-   npm run deploy
+   npm run deploy -- --secrets-file .env.production
    ```
 
    Wrangler provisions two KV namespaces (`OAUTH_KV`, `X_CACHE`) and the SQLite-backed `PAID_BUDGET` Durable Object. [Cloudflare resource provisioning](https://developers.cloudflare.com/changelog/post/2025-10-24-automatic-resource-provisioning/)
 
-4. Generate an owner password of at least 16 characters. Create an X developer app, fund its credits, and obtain its app-only bearer token. Enter each value at the corresponding Wrangler prompt, or use **Workers & Pages → cortado → Settings → Variables and Secrets** with type **Secret**. [Cloudflare Worker secrets](https://developers.cloudflare.com/workers/configuration/secrets/)
+5. On subsequent releases, run `npm run deploy`. After Wrangler publishes a version, the command runs four live MCP calls against that deployment and posts their results and the Worker version to the branch's PR using the authenticated GitHub CLI. Set `CORTADO_SMOKE_PR` to select a PR by number. A failed smoke test exits nonzero after publishing its results. The Worker version is already live at that point.
 
-   ```sh
-   npx wrangler secret put OAUTH_OWNER_PASSWORD
-   npx wrangler secret put X_BEARER_TOKEN
-   ```
-
-5. Connect through the configured origin and run the client check above. Cortado grants access only after successful owner authorization. This OAuth flow connects the MCP client to Cortado. The Worker uses its own credentials for reads from X.
+Run `npm run smoke` to repeat the four calls independently. The checks read @jack's first post and @addyosmani's Article, then read replies and the author's thread for the Article. Allow for official X API charges on cache misses. The standalone command defaults to the Cortado endpoint above. Set `CORTADO_MCP_URL` for another deployment or a custom domain. In a terminal, open the printed loopback address on the same machine and authorize with the owner password. For a noninteractive run, supply a current Cortado OAuth access token for that endpoint in `CORTADO_MCP_ACCESS_TOKEN`. Use `npm run smoke -- --report-pr` to post a repeated check. GitHub receives only the per-case results.
 
 ## Contributing and license
 
