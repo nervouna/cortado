@@ -7,7 +7,7 @@
   "workers_dev": true,
   "vars": {
     "PUBLIC_ORIGIN": "https://cortado.damao-labs.workers.dev",
-    "DAILY_BUDGET_CENTS": "200"
+    "DAILY_BUDGET_CENTS": "500"
   },
   "kv_namespaces": [{ "binding": "OAUTH_KV" }, { "binding": "X_CACHE" }],
   "durable_objects": {

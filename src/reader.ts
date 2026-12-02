@@ -1,10 +1,12 @@
 import { type ArticleFormat, matchesArticle, type Post, renderPost } from "./content.js";
-import { fetchFallback } from "./fallback.js";
+import { FallbackCache, fetchFallback } from "./fallback.js";
 import { isBotReply, replyBotHandles } from "./reply-filter.js";
 import { type PostUrl, parsePostUrl } from "./urls.js";
-import { type XApi, XReadError } from "./x.js";
+import { markStale, type XApi, XReadError } from "./x.js";
 
-type Api = Pick<XApi, "lookup" | "search">;
+type Api = Pick<XApi, "lookup" | "search" | "staleSince" | "oldestUsedAt">;
+type Fallback = FallbackCache | typeof fetchFallback;
+type FallbackResult = { post: Post; staleSince?: number };
 type SearchOptions = Parameters<XApi["search"]>[1];
 export interface ReplyOptions {
   sort?: "popular" | "recent";
@@ -45,11 +47,26 @@ async function sample(api: Api, query: string, options: SearchOptions, maxPages 
   };
 }
 
-async function resolvePost(
+async function fallbackPost(
   api: Api,
-  link: PostUrl,
-  fallback?: typeof fetchFallback,
-): Promise<Post> {
+  fallback: Fallback,
+  id: string,
+  cacheOnly: boolean,
+): Promise<FallbackResult | null> {
+  if (cacheOnly) return fallback instanceof FallbackCache ? fallback.cached(id) : null;
+  const post =
+    fallback instanceof FallbackCache
+      ? await fallback.read(id, api.oldestUsedAt ?? 0)
+      : await fallback(id);
+  return { post };
+}
+
+function useFallback(api: Api, result: FallbackResult): Post {
+  if (result.staleSince !== undefined) markStale(api, result.staleSince);
+  return result.post;
+}
+
+async function resolvePost(api: Api, link: PostUrl, fallback?: Fallback | null): Promise<Post> {
   if (link.kind === "post") return api.lookup(link.id);
   const query = `url:"x.com/i/article/${link.id}" OR url:"twitter.com/i/article/${link.id}"`;
   let nextToken: string | undefined;
@@ -57,6 +74,7 @@ async function resolvePost(
   for (let page = 0; page < 2; page++) {
     const result = await api.search(query, {
       archive: true,
+      articleLookup: true,
       maxResults: PAGE_SIZE,
       nextToken,
     });
@@ -67,9 +85,15 @@ async function resolvePost(
         if (checked.size >= 2) break;
         if (!candidate.article || candidate.article.id || checked.has(candidate.id)) continue;
         checked.add(candidate.id);
-        const other = await fallback(candidate.id).catch(() => undefined);
-        if (other?.id === candidate.id && matchesArticle(other, link.id)) {
-          return candidate.article.text ? candidate : other;
+        const other = await fallbackPost(
+          api,
+          fallback,
+          candidate.id,
+          api.staleSince !== undefined,
+        ).catch(() => null);
+        if (other?.post.id === candidate.id && matchesArticle(other.post, link.id)) {
+          const verified = useFallback(api, other);
+          return candidate.article.text ? candidate : verified;
         }
       }
     }
@@ -96,7 +120,7 @@ function postPage(post: Post, offset: number): string {
   return `${header}\n\n${text.slice(offset, end)}${next}`;
 }
 
-async function hydrateQuotes(api: Api, posts: Post[]): Promise<Post[]> {
+async function hydrateQuotes(api: Api, posts: Post[], cacheOnly = false): Promise<Post[]> {
   const lookedUp = new Map<string, Post | null>();
   const result: Post[] = [];
   for (const post of posts) {
@@ -115,9 +139,15 @@ async function hydrateQuotes(api: Api, posts: Post[]): Promise<Post[]> {
       let found = lookedUp.get(id);
       if (found === undefined) {
         try {
-          found = await api.lookup(id);
+          found = cacheOnly
+            ? await api.lookup(id, "quotedPost", true)
+            : await api.lookup(id, "quotedPost");
         } catch (error) {
-          if (!(error instanceof XReadError) || error.kind !== "unavailable") throw error;
+          if (
+            !(error instanceof XReadError) ||
+            (error.kind !== "unavailable" && !(cacheOnly && error.kind === "cache-miss"))
+          )
+            throw error;
           found = null;
         }
         lookedUp.set(id, found);
@@ -130,33 +160,56 @@ async function hydrateQuotes(api: Api, posts: Post[]): Promise<Post[]> {
   return result;
 }
 
-export async function readPost(api: Api, url: string, fallback = fetchFallback, offset = 0) {
+export async function readPost(
+  api: Api,
+  url: string,
+  fallback: Fallback | null = fetchFallback,
+  offset = 0,
+) {
   const link = parsePostUrl(url);
+  const saved =
+    link.kind === "post" && fallback instanceof FallbackCache
+      ? await fallback.cached(link.id)
+      : null;
+  const freshFallback = saved && saved.staleSince === undefined ? saved.post : undefined;
   let post: Post;
   try {
-    post = await resolvePost(api, link, fallback);
+    post = freshFallback
+      ? await api.lookup(link.id, "post", true)
+      : await resolvePost(api, link, fallback);
   } catch (error) {
-    if (
-      link.kind !== "post" ||
-      !(error instanceof XReadError) ||
-      (error.kind !== "temporary" && error.kind !== "configuration")
-    )
-      throw error;
-    post = await fallback(link.id);
-  }
-
-  if (post.source === "X API" && post.article && !post.article.text) {
-    const other = await fallback(post.id).catch(() => undefined);
-    const expectedArticle = link.kind === "article" ? link.id : post.article.id;
-    if (
-      other?.article?.text &&
-      other.id === post.id &&
-      (!expectedArticle || matchesArticle(other, expectedArticle))
-    ) {
-      post = other;
+    if (!(error instanceof XReadError)) throw error;
+    if (error.kind === "cache-miss" && freshFallback) {
+      post = freshFallback;
+    } else {
+      if (
+        !fallback ||
+        link.kind !== "post" ||
+        (!error.localBudgetExhausted &&
+          error.kind !== "temporary" &&
+          error.kind !== "configuration")
+      )
+        throw error;
+      const other = await fallbackPost(api, fallback, link.id, error.localBudgetExhausted);
+      if (!other) throw error;
+      post = useFallback(api, other);
     }
   }
-  const [withQuote] = await hydrateQuotes(api, [post]);
+
+  if (fallback && post.source === "X API" && post.article && !post.article.text) {
+    const other = freshFallback
+      ? { post: freshFallback }
+      : await fallbackPost(api, fallback, post.id, api.staleSince !== undefined).catch(() => null);
+    const expectedArticle = link.kind === "article" ? link.id : post.article.id;
+    if (
+      other?.post.article?.text &&
+      other.post.id === post.id &&
+      (!expectedArticle || matchesArticle(other.post, expectedArticle))
+    ) {
+      post = useFallback(api, other);
+    }
+  }
+  const [withQuote] = await hydrateQuotes(api, [post], Boolean(freshFallback));
   return postPage(withQuote ?? post, offset);
 }
 
@@ -276,7 +329,9 @@ export async function readReplies(api: Api, url: string, options: ReplyOptions =
   if (!Number.isInteger(limit) || limit < 1 || limit > 20)
     throw new Error("limit must be an integer from 1 to 20.");
   const sort = options.sort ?? "popular";
-  const target = await resolvePost(api, parsePostUrl(url));
+  const link = parsePostUrl(url);
+  const target =
+    link.kind === "post" ? await api.lookup(link.id, "replyRoot") : await resolvePost(api, link);
   const popular = sort === "popular";
   const order = popular ? "relevancy" : "recency";
   const searchOptions: SearchOptions = {

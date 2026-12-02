@@ -126,6 +126,32 @@ describe("single post", () => {
     expect(fallback).not.toHaveBeenCalled();
   });
 
+  it("keeps a stale publishing post from X when its Article body was unavailable", async () => {
+    const x = Object.assign(api(), { staleSince: Date.UTC(2026, 0, 1) });
+    x.lookup.mockResolvedValue(post("11", { article: { id: "987", title: "Paper", text: "" } }));
+    const fallback = vi.fn();
+    const result = await readPost(x, status, fallback);
+    expect(result).toContain("Source: X API");
+    expect(result).toContain("Article body unavailable");
+    expect(fallback).not.toHaveBeenCalled();
+  });
+
+  it("resolves a stale Article search from its cached pages without consulting FxTwitter", async () => {
+    const x = Object.assign(api(), { staleSince: Date.UTC(2026, 0, 1) });
+    x.search.mockResolvedValueOnce({
+      posts: [post("80", { article: { title: "Unverified title", text: "" } })],
+      nextToken: "2",
+    });
+    x.search.mockResolvedValueOnce({
+      posts: [post("81", { article: { id: "987", title: "Paper", text: "Saved Article body." } })],
+    });
+    const fallback = vi.fn();
+    const result = await readPost(x, "https://x.com/i/article/987", fallback);
+    expect(result).toContain("Source: X API");
+    expect(result).toContain("Saved Article body.");
+    expect(fallback).not.toHaveBeenCalled();
+  });
+
   it("tries the public fallback when official data has only an Article title", async () => {
     const x = api();
     x.lookup.mockResolvedValue(post("11", { article: { title: "Paper", text: "" } }));
@@ -150,7 +176,7 @@ describe("single post", () => {
     expect(result).toContain("Quoted writer");
     expect(result).toContain("Body of post 44.");
     expect(result).not.toContain("Body of post 99.");
-    expect(x.lookup.mock.calls).toEqual([["11"], ["44"]]);
+    expect(x.lookup.mock.calls).toEqual([["11"], ["44", "quotedPost"]]);
   });
 
   it("marks unavailable quotes and propagates budget errors without a fallback", async () => {
@@ -345,7 +371,7 @@ describe("reply discussion", () => {
         },
       ]),
     );
-    expect(x.lookup.mock.calls).toEqual([["11"], ["117"], ["146"]]);
+    expect(x.lookup.mock.calls).toEqual([["11", "replyRoot"], ["117"], ["146"]]);
     expect(result).toContain("Showing 2 of 98 sampled");
     expect(result).toContain(
       "Direct search requested X sort_order=relevancy and returned 99 unique candidates across 4 pages (more pages available).",
@@ -398,7 +424,10 @@ describe("reply discussion", () => {
     const result = await readReplies(x, status, { limit: 2 });
     expect(result.match(/Body of post 90\./g)).toHaveLength(2);
     expect(result).not.toContain("Body of post 80.");
-    expect(x.lookup.mock.calls).toEqual([["11"], ["90"]]);
+    expect(x.lookup.mock.calls).toEqual([
+      ["11", "replyRoot"],
+      ["90", "quotedPost"],
+    ]);
   });
 
   it.each(["recent", "popular"] as const)(
@@ -477,7 +506,7 @@ describe("reply discussion", () => {
     expect(result).toContain("No direct replies remained after filtering");
     expect(result).not.toContain("X returned no visible direct replies");
     expect(x.search).toHaveBeenCalledTimes(1);
-    expect(x.lookup.mock.calls).toEqual([["11"]]);
+    expect(x.lookup.mock.calls).toEqual([["11", "replyRoot"]]);
   });
 
   it("rechecks selected replies and keeps children of excluded parents out of the result", async () => {
@@ -516,7 +545,7 @@ describe("reply discussion", () => {
       "relevancy",
       "relevancy",
     ]);
-    expect(x.lookup.mock.calls).toEqual([["11"]]);
+    expect(x.lookup.mock.calls).toEqual([["11", "replyRoot"]]);
   });
 
   it("propagates the budget error when enriching a selected candidate", async () => {
@@ -526,7 +555,7 @@ describe("reply discussion", () => {
     x.search.mockResolvedValueOnce({ posts: [post("12", { handle: "", name: "", authorId: "" })] });
     await expect(readReplies(x, status)).rejects.toBe(error);
     expect(x.search).toHaveBeenCalledTimes(1);
-    expect(x.lookup.mock.calls).toEqual([["11"], ["12"]]);
+    expect(x.lookup.mock.calls).toEqual([["11", "replyRoot"], ["12"]]);
   });
 
   it("distinguishes an empty visible discussion from a budget error", async () => {

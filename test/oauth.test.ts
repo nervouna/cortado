@@ -192,10 +192,13 @@ describe("Owner authorization", () => {
         const result = await client.callTool({ name: "read_post", arguments: { url } });
         expect(result.isError).toBeFalsy();
         expect(result.content).toEqual([
-          { type: "text", text: expect.stringContaining("Fixture post from Cortado") },
+          {
+            type: "text",
+            text: expect.stringMatching(/Source: FxTwitter[\s\S]*Fixture post from Cortado/),
+          },
         ]);
       }
-      expect(fetchUpstream).toHaveBeenCalledTimes(links.length);
+      expect(fetchUpstream).toHaveBeenCalledTimes(1);
     } finally {
       await client.close();
     }

@@ -9,6 +9,7 @@ afterEach(() => vi.restoreAllMocks());
 
 const post = { id: "20", text: "A post", author_id: "7", conversation_id: "20" };
 const user = { id: "7", name: "A Reader", username: "reader" };
+const dailyBudgetMicros = Number(env.DAILY_BUDGET_CENTS) * 10_000;
 
 it("uses the current projection, caches normalized results and bills the returned resources", async () => {
   const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
@@ -32,35 +33,74 @@ it("uses the current projection, caches normalized results and bills the returne
     `Cortado/${SERVER_VERSION} (+https://github.com/nervouna/cortado)`,
   );
   const budget = env.PAID_BUDGET.getByName("x-reads");
-  expect(await budget.reserve(1_985_001)).toBeNull();
-  expect(await budget.reserve(1_985_000)).toBeTruthy();
+  expect(await budget.reserve(dailyBudgetMicros - 15_000 + 1)).toBeNull();
+  expect(await budget.reserve(dailyBudgetMicros - 15_000)).toBeTruthy();
   expect((await api.lookup("20")).id).toBe("20");
   await expect(api.lookup("21")).rejects.toMatchObject({ kind: "budget" });
   expect(fetcher).toHaveBeenCalledTimes(1);
 });
 
-it("logs connection failures without credentials or request URLs and retains the reservation", async () => {
-  const log = vi.spyOn(console, "error").mockImplementation(() => {});
-  const api = new XApi(
-    env,
-    vi
-      .fn<typeof fetch>()
-      .mockRejectedValue(
-        new TypeError(
-          `connection closed https://api.x.com/2/private?query=test Bearer ${env.X_BEARER_TOKEN}`,
+it.each([
+  ["replyRoot", 5_000],
+  ["quotedPost", 15_000],
+  ["post", 30_000],
+] as const)(
+  "logs a %s connection failure safely and retains its reservation",
+  async (projection, reserved) => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const api = new XApi(
+      env,
+      vi
+        .fn<typeof fetch>()
+        .mockRejectedValue(
+          new TypeError(
+            `connection closed https://api.x.com/2/private?query=test Bearer ${env.X_BEARER_TOKEN}`,
+          ),
         ),
-      ),
-  );
-  await expect(api.lookup("20")).rejects.toMatchObject({
-    kind: "temporary",
-    message: "The connection to the X API failed.",
-  });
-  expect(log).toHaveBeenCalledWith("X API transport failure", {
-    host: "api.x.com",
-    name: "TypeError",
-    message: "connection closed [redacted] [redacted]",
-  });
-  expect(await env.PAID_BUDGET.getByName("x-reads").reserve(1_940_001)).toBeNull();
+    );
+    await expect(api.lookup("20", projection)).rejects.toMatchObject({
+      kind: "temporary",
+      message: "The connection to the X API failed.",
+    });
+    expect(log).toHaveBeenCalledWith("X API transport failure", {
+      host: "api.x.com",
+      name: "TypeError",
+      message: "connection closed [redacted] [redacted]",
+    });
+    const budget = env.PAID_BUDGET.getByName("x-reads");
+    expect(await budget.reserve(dailyBudgetMicros - reserved + 1)).toBeNull();
+    expect(await budget.reserve(dailyBudgetMicros - reserved)).toBeTruthy();
+  },
+);
+
+it("expands only the resources needed for each lookup of the same post", async () => {
+  const fetcher = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(
+      Response.json({ data: { id: "20", created_at: "2026-12-01T00:00:00Z" } }),
+    )
+    .mockResolvedValueOnce(Response.json({ data: post, includes: { users: [user] } }))
+    .mockResolvedValueOnce(Response.json({ data: post, includes: { users: [user] } }));
+  const api = new XApi(env, fetcher);
+  expect((await api.lookup("20", "replyRoot")).createdAt).toBe("2026-12-01T00:00:00Z");
+  expect((await api.lookup("20", "quotedPost")).handle).toBe("reader");
+  await api.lookup("20");
+  const queries = fetcher.mock.calls.map(([url]) => new URL(String(url)).searchParams);
+  expect(queries).toHaveLength(3);
+  expect(queries[0]?.get("post.fields")?.split(",").sort()).toEqual([
+    "created_at",
+    "public_metrics",
+    "withheld",
+  ]);
+  expect(queries[0]?.has("expansions")).toBe(false);
+  expect(queries[0]?.has("user.fields")).toBe(false);
+  expect(queries[0]?.has("media.fields")).toBe(false);
+  const quoteExpansions = queries[1]?.get("expansions")?.split(",");
+  expect(quoteExpansions).toContain("author_id");
+  expect(quoteExpansions).toContain("attachments.media_keys");
+  expect(quoteExpansions).not.toContain("referenced_posts");
+  expect(queries[1]?.has("media.fields")).toBe(true);
+  expect(queries[2]?.get("expansions")?.split(",")).toContain("referenced_posts");
 });
 
 it("reports and logs a timeout while reading the response", async () => {
@@ -84,14 +124,17 @@ it("reports and logs a timeout while reading the response", async () => {
 
 it("serializes concurrent reservations against a single UTC allowance", async () => {
   const budget = env.PAID_BUDGET.getByName("x-reads");
-  const results = await Promise.all(Array.from({ length: 12 }, () => budget.reserve(400_000)));
+  const reservation = dailyBudgetMicros / 5;
+  const actual = reservation / 4;
+  const released = reservation - actual;
+  const results = await Promise.all(Array.from({ length: 12 }, () => budget.reserve(reservation)));
   expect(results.filter(Boolean)).toHaveLength(5);
   const id = results.find((value) => value !== null);
   if (!id) throw new Error("The first reservation should succeed.");
-  await budget.settle(id, 100_000);
-  await budget.settle(id, 100_000);
-  expect(await budget.reserve(300_001)).toBeNull();
-  expect(await budget.reserve(300_000)).toBeTruthy();
+  await budget.settle(id, actual);
+  await budget.settle(id, actual);
+  expect(await budget.reserve(released + 1)).toBeNull();
+  expect(await budget.reserve(released)).toBeTruthy();
 });
 
 it("preserves page boundaries, archive lower bounds and empty responses in KV", async () => {
@@ -122,7 +165,7 @@ it("preserves page boundaries, archive lower bounds and empty responses in KV", 
 
 it("requests 100 reply candidates without expansions when only 50 cents remain", async () => {
   const budget = env.PAID_BUDGET.getByName("x-reads");
-  expect(await budget.reserve(1_500_000)).toBeTruthy();
+  expect(await budget.reserve(dailyBudgetMicros - 500_000)).toBeTruthy();
   const data = Array.from({ length: 100 }, (_, index) => ({
     id: String(index + 1),
     text: "Reply",
@@ -173,7 +216,37 @@ it("caches partial candidate pages separately from expanded search results", asy
   expect((await api.search(query, { archive: true })).posts[0]?.handle).toBe("reader");
   expect(await api.search(query, candidates)).toEqual(page);
   expect(fetcher).toHaveBeenCalledTimes(2);
-  expect(await env.PAID_BUDGET.getByName("x-reads").reserve(1_980_000)).toBeTruthy();
+  expect(
+    await env.PAID_BUDGET.getByName("x-reads").reserve(dailyBudgetMicros - 20_000),
+  ).toBeTruthy();
+});
+
+it("retains the reservation when expanded search returns a partial response", async () => {
+  const api = new XApi(env, async () =>
+    Response.json({
+      data: [post],
+      includes: { posts: [{ id: "21", text: "A quote" }], users: [user] },
+      errors: [{ type: "https://api.x.com/2/problems/resource-not-found" }],
+    }),
+  );
+  const page = await api.search("conversation_id:20", { archive: true });
+  expect(page).toMatchObject({ posts: [{ id: "20" }], partial: true });
+  const budget = env.PAID_BUDGET.getByName("x-reads");
+  expect(await budget.reserve(dailyBudgetMicros - 300_000 + 1)).toBeNull();
+  expect(await budget.reserve(dailyBudgetMicros - 300_000)).toBeTruthy();
+});
+
+it("retains the full page reservation when expanded search returns an upstream error", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  const api = new XApi(env, async () =>
+    Response.json({ title: "Upstream failed" }, { status: 500 }),
+  );
+  await expect(api.search("conversation_id:20", { archive: true })).rejects.toMatchObject({
+    kind: "temporary",
+  });
+  const budget = env.PAID_BUDGET.getByName("x-reads");
+  expect(await budget.reserve(dailyBudgetMicros - 300_000 + 1)).toBeNull();
+  expect(await budget.reserve(dailyBudgetMicros - 300_000)).toBeTruthy();
 });
 
 it("pauses paid reads when X returns unrequested expansions for a full candidate page", async () => {
@@ -258,4 +331,159 @@ it("does not follow an upstream redirect or expose its destination", async () =>
   await expect(api.lookup("20")).rejects.toMatchObject({ kind: "invalid" });
   expect(fetcher).toHaveBeenCalledTimes(1);
   expect(fetcher.mock.calls[0]?.[1]?.redirect).toBe("manual");
+});
+
+const day = 86_400;
+const discussion = "in_reply_to_tweet_id:20";
+
+async function storedPage() {
+  const { keys } = await env.X_CACHE.list({ prefix: "x:v1:" });
+  expect(keys).toHaveLength(1);
+  const key = keys[0];
+  if (!key?.expiration) throw new Error("Expected one X cache key with an expiration.");
+  const entry = await env.X_CACHE.get<{ page: unknown; cachedAt: number }>(key.name, "json");
+  if (!entry) throw new Error("Expected a cached page.");
+  return { key, entry };
+}
+
+it.each([
+  ["post", day, (api: XApi) => api.lookup("20")],
+  ["quoted post", day, (api: XApi) => api.lookup("20", "quotedPost")],
+  ["reply root", 1_800, (api: XApi) => api.lookup("20", "replyRoot")],
+  ["search", 1_800, (api: XApi) => api.search(discussion, { archive: true })],
+  [
+    "reply candidates",
+    1_800,
+    (api: XApi) => api.search(discussion, { archive: false, replyCandidates: true }),
+  ],
+  [
+    "Article search",
+    day,
+    (api: XApi) => api.search('url:"x.com/i/article/20"', { archive: true, articleLookup: true }),
+  ],
+] as const)(
+  "keeps a %s page fresh for %i seconds and retains it for seven more days",
+  async (_name, freshSeconds, read) => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ data: post }));
+    const api = new XApi(env, fetcher);
+    const result = await read(api);
+    const { key, entry } = await storedPage();
+    expect(entry.cachedAt).toBeGreaterThan(Date.now() - 60_000);
+    expect(entry.cachedAt).toBeLessThanOrEqual(Date.now());
+    const retention = freshSeconds + 7 * day;
+    const actualExpiration = key.expiration ?? 0;
+    expect(
+      Math.abs(actualExpiration - Math.floor(entry.cachedAt / 1_000) - retention),
+    ).toBeLessThan(3);
+
+    const budget = env.PAID_BUDGET.getByName("x-reads");
+    expect(await budget.reserve(dailyBudgetMicros - 5_000)).toBeTruthy();
+    const cutoff = Date.now() - freshSeconds * 1_000;
+    await env.X_CACHE.put(key.name, JSON.stringify({ ...entry, cachedAt: cutoff + 5_000 }));
+    const cacheOnly = new XApi(env, fetcher, "cache-only");
+    expect(await read(cacheOnly)).toEqual(result);
+    expect(cacheOnly.staleSince).toBeUndefined();
+    const staleAt = cutoff - 5_000;
+    await env.X_CACHE.put(key.name, JSON.stringify({ ...entry, cachedAt: staleAt }));
+    await expect(read(cacheOnly)).rejects.toMatchObject({ kind: "cache-miss" });
+    expect(await read(api)).toEqual(result);
+    expect(api.staleSince).toBe(staleAt);
+    const expiredAt = Date.now() - (retention + 60) * 1_000;
+    await env.X_CACHE.put(key.name, JSON.stringify({ ...entry, cachedAt: expiredAt }));
+    await expect(read(api)).rejects.toMatchObject({ kind: "budget", localBudgetExhausted: true });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("reports the oldest stale timestamp and preserves the original lifetime of legacy pages", async () => {
+  const fetcher = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ data: post }));
+  const api = new XApi(env, fetcher);
+  await api.lookup("20");
+  const { key, entry } = await storedPage();
+  const budget = env.PAID_BUDGET.getByName("x-reads");
+  expect(await budget.reserve(dailyBudgetMicros - 5_000)).toBeTruthy();
+  const older = Date.now() - 3 * day * 1_000;
+  const newer = older + day * 1_000;
+  for (const time of [newer, older, newer]) {
+    await env.X_CACHE.put(key.name, JSON.stringify({ ...entry, cachedAt: time }));
+    expect((await api.lookup("20")).id).toBe("20");
+  }
+  expect(api.staleSince).toBe(older);
+  expect(api.oldestUsedAt).toBe(older);
+  const legacyValue = JSON.stringify({ page: entry.page });
+  await env.X_CACHE.put(key.name, legacyValue, { expirationTtl: 120 });
+  const legacyExpiration = (await env.X_CACHE.list()).keys[0]?.expiration;
+  const cacheOnly = new XApi(env, fetcher, "cache-only");
+  expect((await cacheOnly.lookup("20")).id).toBe("20");
+  expect(cacheOnly.staleSince).toBeUndefined();
+  expect(cacheOnly.oldestUsedAt).toBeNull();
+  expect((await api.lookup("20")).id).toBe("20");
+  expect(api.staleSince).toBe(older);
+  expect(api.oldestUsedAt).toBeNull();
+  expect(await env.X_CACHE.get(key.name)).toBe(legacyValue);
+  expect((await env.X_CACHE.list()).keys[0]?.expiration).toBe(legacyExpiration);
+  await env.X_CACHE.put(key.name, JSON.stringify({ ...entry, cachedAt: newer }));
+  expect((await api.lookup("20")).id).toBe("20");
+  expect(api.staleSince).toBe(older);
+  const refresh = new XApi(env, fetcher, "refresh");
+  await expect(refresh.lookup("20")).rejects.toMatchObject({ kind: "budget" });
+  expect(fetcher).toHaveBeenCalledTimes(1);
+});
+
+it("propagates upstream credit rejection and an overspend pause even with a stale page", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  const fetcher = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ data: post }))
+    .mockResolvedValueOnce(Response.json({ title: "Credits depleted" }, { status: 402 }));
+  const api = new XApi(env, fetcher);
+  await api.lookup("20");
+  const { key, entry } = await storedPage();
+  await env.X_CACHE.put(
+    key.name,
+    JSON.stringify({ ...entry, cachedAt: Date.now() - 2 * day * 1_000 }),
+  );
+  await expect(api.lookup("20")).rejects.toMatchObject({
+    kind: "budget",
+    localBudgetExhausted: false,
+  });
+  const budget = env.PAID_BUDGET.getByName("x-reads");
+  const reservation = await budget.reserve(1);
+  if (!reservation) throw new Error("Expected a reservation before the pause.");
+  await budget.settle(reservation, 2);
+  await expect(api.lookup("20")).rejects.toMatchObject({
+    kind: "budget",
+    localBudgetExhausted: false,
+  });
+  expect(api.staleSince).toBeUndefined();
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+it("invalidates a cached projection when another lookup confirms the post was removed", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  const fetcher = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ data: post }))
+    .mockResolvedValueOnce(new Response(null, { status: 404 }));
+  const api = new XApi(env, fetcher);
+  await api.lookup("20", "replyRoot");
+  await expect(api.lookup("20")).rejects.toMatchObject({ kind: "unavailable" });
+  const cacheOnly = new XApi(env, fetcher, "cache-only");
+  await expect(cacheOnly.lookup("20", "replyRoot")).rejects.toMatchObject({ kind: "cache-miss" });
+  expect(cacheOnly.sawUnavailable).toBe(true);
+  const budget = env.PAID_BUDGET.getByName("x-reads");
+  expect(await budget.reserve(dailyBudgetMicros - 35_000)).toBeTruthy();
+  await expect(api.lookup("20", "replyRoot")).rejects.toMatchObject({ kind: "budget" });
+  expect(api.staleSince).toBeUndefined();
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+it("checks a single lookup's cache without disabling later upstream reads", async () => {
+  const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ data: post }));
+  const api = new XApi(env, fetcher);
+  await expect(api.lookup("20", "post", true)).rejects.toMatchObject({ kind: "cache-miss" });
+  expect(fetcher).not.toHaveBeenCalled();
+  await api.lookup("20");
+  expect((await api.lookup("20", "post", true)).id).toBe("20");
+  expect(api.readStats).toEqual({ upstreamRequests: 1, cacheHits: 1 });
 });

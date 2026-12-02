@@ -5,6 +5,8 @@ const jack = "https://x.com/jack/status/20";
 const articleId = "2128026328871952420";
 const article = `https://x.com/addyosmani/status/${articleId}`;
 const articleTitle = "Your Ambition is your Agent's Bottleneck.";
+const readModeKey = "io.github.nervouna.cortado/read-mode";
+const readStatsKey = "io.github.nervouna.cortado/read-stats";
 
 class SmokeFailure extends Error {}
 
@@ -177,20 +179,23 @@ function verifyThread(text, posts) {
   return `Connected author posts: ${count[1]}. Title-only Article: ${linked.url}.`;
 }
 
-const cases = [
-  {
-    name: "read_post",
-    args: { url: jack },
-    verify(text, posts) {
-      check(
-        posts[0]?.url === jack &&
-          text.includes("@jack") &&
-          text.includes("just setting up my twttr"),
-        "Missing expected @jack post text or permalink.",
-      );
-      return "@jack, just setting up my twttr.";
-    },
+const jackCase = {
+  name: "read_post",
+  args: { url: jack },
+  verify(_text, posts) {
+    const post = posts[0];
+    check(
+      post?.url === jack &&
+        /\(@jack\)$/i.test(post.author) &&
+        post.body.split("\n\n", 1)[0] === "just setting up my twttr",
+      "Missing expected @jack post text or permalink.",
+    );
+    return "@jack, just setting up my twttr.";
   },
+};
+
+const fullCases = [
+  jackCase,
   { name: "read_post", args: { url: article }, verify: verifyArticle },
   {
     name: "read_replies",
@@ -201,10 +206,16 @@ const cases = [
   { name: "read_thread", args: { url: article }, verify: verifyThread },
 ];
 
+const deploymentCases = [
+  { ...jackCase, mode: "refresh", upstreamRequests: 1, cacheHits: 0 },
+  { ...jackCase, mode: "cache-only", upstreamRequests: 0, cacheHits: 1 },
+];
+
 function toolFailure(text) {
   const knownErrors = [
     "The X API request timed out.",
     "The connection to the X API failed.",
+    "No fresh cached X API result is available for this read.",
     "The X request failed or timed out.",
     "X rejected the Worker's bearer token.",
     "X rate-limited this request. Try again later.",
@@ -225,26 +236,52 @@ function toolFailure(text) {
   return "Cortado returned a tool error.";
 }
 
-async function runCase(client, { name, args, verify }) {
-  const label = `${name} ${args.url}${args.sort ? ` (sort=${args.sort})` : ""}`;
+function caseLabel({ name, args, mode }) {
+  const label = `${name} ${args.url}`;
+  if (mode) return `${label} (${mode})`;
+  return args.sort ? `${label} (sort=${args.sort})` : label;
+}
+
+async function runCase(client, test, refreshed) {
+  const { name, args, verify, mode } = test;
+  const label = caseLabel(test);
   let source = "not reported";
+  let counters = mode ? " Read counters not reported." : "";
   try {
-    const result = await client.callTool({ name, arguments: args }, { timeout: 120_000 });
+    const request = { name, arguments: args };
+    if (mode) request._meta = { [readModeKey]: mode };
+    const result = await client.callTool(request, { timeout: 120_000 });
+    const stats = result._meta?.[readStatsKey];
+    if (
+      mode &&
+      Number.isSafeInteger(stats?.upstreamRequests) &&
+      Number.isSafeInteger(stats?.cacheHits)
+    ) {
+      counters = ` upstreamRequests=${stats.upstreamRequests}, cacheHits=${stats.cacheHits}.`;
+    }
     const markdown = result.content?.find((item) => item.type === "text")?.text;
     check(typeof markdown === "string" && markdown.length > 0, "Missing text result.");
     check(!result.isError, toolFailure(markdown));
     const posts = parsePosts(markdown);
     source = posts[0]?.source ?? "not reported";
-    if (name !== "read_post")
+    if (mode) {
+      check(source === "X API", "Expected an official X API result.");
+      check(
+        stats?.upstreamRequests === test.upstreamRequests && stats?.cacheHits === test.cacheHits,
+        `Expected upstreamRequests=${test.upstreamRequests}, cacheHits=${test.cacheHits}.`,
+      );
+      if (mode === "cache-only")
+        check(markdown === refreshed, "Cached Markdown differs from the refreshed post.");
+    } else if (name !== "read_post")
       check(
         posts.every((post) => post.source === "X API"),
         "Unexpected collection source.",
       );
     const detail = verify(markdown, posts, args);
-    return `PASS ${label} — Source: ${source}. ${detail}`;
+    return { line: `PASS ${label} — Source: ${source}.${counters} ${detail}`, markdown };
   } catch (error) {
     const reason = error instanceof SmokeFailure ? error.message : "MCP request failed.";
-    return `FAIL ${label} — Source: ${source}. ${reason}`;
+    return { line: `FAIL ${label} — Source: ${source}.${counters} ${reason}` };
   }
 }
 
@@ -267,6 +304,7 @@ function getEndpoint() {
 
 async function run() {
   const client = new Client({ name: "cortado-smoke", version: "1.0.0" });
+  const cases = process.argv.includes("--full") ? fullCases : deploymentCases;
   const lines = [];
   try {
     const endpoint = getEndpoint();
@@ -282,13 +320,22 @@ async function run() {
       requestInit: { redirect: "error", headers: { Authorization: `Bearer ${token}` } },
     });
     await client.connect(transport, { timeout: 30_000 });
-    for (const test of cases) lines.push(await runCase(client, test));
+    let refreshed;
+    for (const test of cases) {
+      if (test.mode === "cache-only" && !refreshed) {
+        lines.push(`SKIP ${caseLabel(test)} — The refresh did not pass.`);
+        continue;
+      }
+      const { line, markdown } = await runCase(client, test, refreshed);
+      lines.push(line);
+      if (test.mode === "refresh") refreshed = markdown;
+    }
   } catch (error) {
     const reason =
       error instanceof SmokeFailure
         ? error.message
         : "MCP connection or OAuth authorization failed.";
-    for (const { name, args } of cases) lines.push(`SKIP ${name} ${args.url} — ${reason}`);
+    for (const test of cases) lines.push(`SKIP ${caseLabel(test)} — ${reason}`);
   } finally {
     await client.close();
   }

@@ -1,3 +1,4 @@
+import { hasUnavailablePost, POST_FRESH_SECONDS, STALE_RETENTION_SECONDS } from "./cache-policy.js";
 import {
   articleContent,
   count,
@@ -11,6 +12,75 @@ import {
   webUrl,
 } from "./content.js";
 import { USER_AGENT } from "./meta.js";
+
+const RETAIN_SECONDS = POST_FRESH_SECONDS + STALE_RETENTION_SECONDS;
+
+class UnavailableFallback extends Error {}
+
+export function fallbackCacheKey(id: string): string {
+  return `fx:v1:status:${id}`;
+}
+
+interface Snapshot {
+  post: Post;
+  cachedAt: number;
+}
+
+export class FallbackCache {
+  constructor(
+    private readonly kv: KVNamespace,
+    private readonly fetchPost: typeof fetchFallback = fetchFallback,
+  ) {}
+
+  async cached(id: string): Promise<(Snapshot & { staleSince?: number }) | null> {
+    const value = await this.kv.get<Snapshot>(fallbackCacheKey(id), "json");
+    if (
+      !value ||
+      value.post?.id !== id ||
+      value.post.source !== "FxTwitter" ||
+      !Number.isFinite(value.cachedAt)
+    )
+      return null;
+    const age = Date.now() - value.cachedAt;
+    if (
+      age < 0 ||
+      age >= RETAIN_SECONDS * 1000 ||
+      (await hasUnavailablePost(this.kv, [id], value.cachedAt))
+    )
+      return null;
+    const post = await this.visibleQuote(value.post, value.cachedAt);
+    return {
+      post,
+      cachedAt: value.cachedAt,
+      staleSince: age >= POST_FRESH_SECONDS * 1000 ? value.cachedAt : undefined,
+    };
+  }
+
+  private async visibleQuote(post: Post, verifiedAt: number): Promise<Post> {
+    if (post.quote && (await hasUnavailablePost(this.kv, [post.quote.id], verifiedAt)))
+      return { ...post, quote: undefined };
+    return post;
+  }
+
+  async read(id: string, verifiedAt = 0): Promise<Post> {
+    const cached = await this.cached(id);
+    if (cached && cached.staleSince === undefined) return cached.post;
+    if (await hasUnavailablePost(this.kv, [id], verifiedAt))
+      throw new UnavailableFallback("X reported this post as unavailable.");
+    const key = fallbackCacheKey(id);
+    let post: Post;
+    try {
+      post = await this.visibleQuote(await this.fetchPost(id), 0);
+    } catch (error) {
+      if (error instanceof UnavailableFallback) await this.kv.delete(key);
+      throw error;
+    }
+    await this.kv.put(key, JSON.stringify({ post, cachedAt: Date.now() }), {
+      expirationTtl: RETAIN_SECONDS,
+    });
+    return post;
+  }
+}
 
 function fallbackMedia(raw: Fields): Post["media"] {
   const result: Post["media"] = [];
@@ -87,14 +157,20 @@ export async function fetchFallback(id: string, fetcher: typeof fetch = fetch): 
   const raw = fields(result.status);
   const status = response.ok ? count(result.code) : response.status;
   if (raw.reason === "private" || fields(raw.author).protected === true)
-    throw new Error("FxTwitter reports that this post is protected.");
-  if (status === 401 || status === 403)
-    throw new Error(`FxTwitter rejected the request (status ${status}).`);
-  if (raw.reason === "deleted") throw new Error("FxTwitter reports that this post was deleted.");
+    throw new UnavailableFallback("FxTwitter reports that this post is protected.");
+  if (status === 401 || status === 403) {
+    const message = `FxTwitter rejected the request (status ${status}).`;
+    if (raw.type === "tombstone" || raw.reason === "deleted")
+      throw new UnavailableFallback(message);
+    throw new Error(message);
+  }
+  if (raw.reason === "deleted")
+    throw new UnavailableFallback("FxTwitter reports that this post was deleted.");
   if (status === 404)
-    throw new Error("Post not found on FxTwitter. It was deleted or does not exist.");
+    throw new UnavailableFallback("Post not found on FxTwitter. It was deleted or does not exist.");
   if (status === 429) throw new Error("The FxTwitter fallback is rate limited. Try again later.");
-  if (raw.type === "tombstone") throw new Error("FxTwitter reports that this post is unavailable.");
+  if (raw.type === "tombstone")
+    throw new UnavailableFallback("FxTwitter reports that this post is unavailable.");
   if (status !== 200 || raw.type !== "status" || raw.id !== id || !str(fields(raw.author).id)) {
     throw new Error("FxTwitter could not return a readable public post.");
   }
