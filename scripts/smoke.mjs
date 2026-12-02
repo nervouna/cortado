@@ -59,6 +59,25 @@ function replyScore(body) {
   return { likes, total: likes + replies + reposts + quotes };
 }
 
+function isBotRequest(body) {
+  const text = body
+    .split(/\n\n(?:Engagement:|Quoted post(?: unavailable)?:|- [^\n]+: <https?:\/\/)/, 1)[0]
+    .trim();
+  const mentions = /^(?:@\w+[\s,，:：]*)+/.exec(text);
+  if (!mentions || !/@(?:grok|threadreaderapp|bot)\b/i.test(mentions[0])) return false;
+  const prompt = text.slice(mentions[0].length);
+  if (!prompt) return true;
+  if (
+    /^(?:(?:please|kindly)\s+)?(?:review this|translate|summari[sz]e|unroll|traduce|résume)\b/iu.test(
+      prompt,
+    )
+  )
+    return true;
+  return /^(?:翻[译譯]|[总總][结結])(?:$|[\s一下成。！？])|^(?:逐字[繁简簡][体體]中文[给給]我|中文版翻[译譯]一下|整理好翻[译譯]好全文[给給]我)(?:$|[\s，,。.!！?？])/u.test(
+    prompt,
+  );
+}
+
 function verifyReplies(text, posts, { sort, limit }) {
   const intro = text.split(/^\*\*[^\n]+\*\*\n/m, 1)[0];
   check(intro.startsWith(`# Replies to post ${articleId}\n`), "Missing reply discussion heading.");
@@ -72,7 +91,7 @@ function verifyReplies(text, posts, { sort, limit }) {
       intro,
     );
   const filter =
-    /^Cortado filtered (\d+) bot replies or requests from the retrieved candidates\.( Direct search also excluded posts by @grok, @threadreaderapp\.)?$/m.exec(
+    /^Cortado filtered (\d+) bot replies or requests from the retrieved candidates\.( Direct search also excluded posts by @grok, @threadreaderapp, @bot\.)?$/m.exec(
       intro,
     );
   check(
@@ -110,15 +129,10 @@ function verifyReplies(text, posts, { sort, limit }) {
   for (const post of posts) {
     const { pathname } = new URL(post.url);
     check(
-      !/^\/(?:grok|threadreaderapp)\//i.test(pathname),
+      !/^\/(?:grok|threadreaderapp|bot)\//i.test(pathname),
       `A known bot account was returned. ${coverage}`,
     );
-    check(
-      !/^(?:@\w+[\s,:]*)*?@(?:grok|threadreaderapp)\b[\s,:]*(?:(?:please|kindly)\s+)?(?:translate|summari[sz]e|unroll|traduce|résume|翻[译譯]|[总總][结結])/iu.test(
-        post.body,
-      ),
-      `An explicit bot request was returned. ${coverage}`,
-    );
+    check(!isBotRequest(post.body), `An explicit bot request was returned. ${coverage}`);
     const id = pathname.split("/").at(-1);
     const date = Date.parse(post.time);
     check(Number.isFinite(date), "Missing reply creation time.");

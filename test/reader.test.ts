@@ -290,7 +290,7 @@ describe("author threads", () => {
 });
 
 describe("reply discussion", () => {
-  const directPopular = "in_reply_to_tweet_id:11 -from:grok -from:threadreaderapp";
+  const directPopular = "in_reply_to_tweet_id:11 -from:grok -from:threadreaderapp -from:bot";
 
   it("ranks older popular replies across four pages before enriching the selected posts", async () => {
     const x = api();
