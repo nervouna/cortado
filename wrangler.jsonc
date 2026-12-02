@@ -1,0 +1,17 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "cortado",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["global_fetch_strictly_public"],
+  "workers_dev": true,
+  "vars": {
+    "PUBLIC_ORIGIN": "https://cortado.damao-labs.workers.dev",
+    "DAILY_BUDGET_CENTS": "200"
+  },
+  "kv_namespaces": [{ "binding": "OAUTH_KV" }, { "binding": "X_CACHE" }],
+  "durable_objects": {
+    "bindings": [{ "name": "PAID_BUDGET", "class_name": "PaidBudget" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["PaidBudget"] }]
+}
