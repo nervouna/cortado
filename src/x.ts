@@ -1,4 +1,5 @@
 import { fields, items, normalizePosts, type Post, str } from "./content.js";
+import { USER_AGENT } from "./meta.js";
 
 type ErrorKind = "unavailable" | "temporary" | "budget" | "configuration" | "invalid" | "access";
 export class XReadError extends Error {
@@ -92,6 +93,14 @@ async function cacheKey(url: URL): Promise<string> {
   return `x:v1:${hash}`;
 }
 
+function logField(text: string, token: string): string {
+  return text
+    .replaceAll(token, "[redacted]")
+    .replace(/\bBearer\s+\S+|\S*[/?]\S*/gi, "[redacted]")
+    .replace(/\s+/g, " ")
+    .slice(0, 300);
+}
+
 export class XApi {
   constructor(
     private readonly env: Env,
@@ -155,13 +164,26 @@ export class XApi {
     let body: unknown;
     try {
       response = await this.fetcher(url.href, {
-        headers: { Authorization: `Bearer ${this.env.X_BEARER_TOKEN}` },
+        headers: { Authorization: `Bearer ${this.env.X_BEARER_TOKEN}`, "User-Agent": USER_AGENT },
         signal: AbortSignal.timeout(12_000),
         redirect: "manual",
       });
-      body = await response.json().catch(() => null);
-    } catch {
-      throw new XReadError("temporary", "The X request failed or timed out.");
+      body = await response.json().catch((error: unknown) => {
+        if (error instanceof SyntaxError) return null;
+        throw error;
+      });
+    } catch (cause) {
+      const error = fields(cause);
+      const name = str(error.name) || "UnknownError";
+      const message = str(error.message) || "No error message";
+      console.error("X API transport failure", {
+        host: url.host,
+        name: logField(name, this.env.X_BEARER_TOKEN),
+        message: logField(message, this.env.X_BEARER_TOKEN),
+      });
+      if (name === "TimeoutError")
+        throw new XReadError("temporary", "The X API request timed out.");
+      throw new XReadError("temporary", "The connection to the X API failed.");
     }
     const payload = fields(body);
     const lookup = !params.query;
@@ -169,6 +191,11 @@ export class XApi {
     const data = Array.isArray(payload.data) ? payload.data : payload.data ? [payload.data] : [];
     if (!response.ok || (data.length === 0 && errors.length > 0)) {
       const error = failure(response.status, payload, lookup);
+      console.error("X API request rejected", {
+        host: url.host,
+        status: response.status,
+        kind: error.kind,
+      });
       if (error.kind === "unavailable") {
         await this.env.X_CACHE.put(key, JSON.stringify({ error: error.message }), {
           expirationTtl: 60,

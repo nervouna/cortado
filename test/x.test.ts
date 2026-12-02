@@ -1,9 +1,11 @@
 import { reset } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { SERVER_VERSION } from "../src/meta.js";
 import { XApi } from "../src/x.js";
 
 beforeEach(reset);
+afterEach(() => vi.restoreAllMocks());
 
 const post = { id: "20", text: "A post", author_id: "7", conversation_id: "20" };
 const user = { id: "7", name: "A Reader", username: "reader" };
@@ -25,6 +27,9 @@ it("uses the current projection, caches normalized results and bills the returne
   expect(url.searchParams.get("post.fields")).toContain("article");
   expect(url.searchParams.get("expansions")).toContain("referenced_posts");
   expect(init?.redirect).toBe("manual");
+  expect(new Headers(init?.headers).get("User-Agent")).toBe(
+    `Cortado/${SERVER_VERSION} (+https://github.com/nervouna/cortado)`,
+  );
   const budget = env.PAID_BUDGET.getByName("x-reads");
   expect(await budget.reserve(1_985_001)).toBeNull();
   expect(await budget.reserve(1_985_000)).toBeTruthy();
@@ -33,13 +38,47 @@ it("uses the current projection, caches normalized results and bills the returne
   expect(fetcher).toHaveBeenCalledTimes(1);
 });
 
-it("retains the reservation on ambiguous transport failure", async () => {
+it("logs connection failures without credentials or request URLs and retains the reservation", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
   const api = new XApi(
     env,
-    vi.fn<typeof fetch>().mockRejectedValue(new TypeError("connection closed")),
+    vi
+      .fn<typeof fetch>()
+      .mockRejectedValue(
+        new TypeError(
+          `connection closed https://api.x.com/2/private?query=test Bearer ${env.X_BEARER_TOKEN}`,
+        ),
+      ),
   );
-  await expect(api.lookup("20")).rejects.toMatchObject({ kind: "temporary" });
+  await expect(api.lookup("20")).rejects.toMatchObject({
+    kind: "temporary",
+    message: "The connection to the X API failed.",
+  });
+  expect(log).toHaveBeenCalledWith("X API transport failure", {
+    host: "api.x.com",
+    name: "TypeError",
+    message: "connection closed [redacted] [redacted]",
+  });
   expect(await env.PAID_BUDGET.getByName("x-reads").reserve(1_940_001)).toBeNull();
+});
+
+it("reports and logs a timeout while reading the response", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.error(new DOMException("operation timed out", "TimeoutError"));
+    },
+  });
+  const api = new XApi(env, async () => new Response(stream));
+  await expect(api.lookup("20")).rejects.toMatchObject({
+    kind: "temporary",
+    message: "The X API request timed out.",
+  });
+  expect(log).toHaveBeenCalledWith("X API transport failure", {
+    host: "api.x.com",
+    name: "TimeoutError",
+    message: "operation timed out",
+  });
 });
 
 it("serializes concurrent reservations against a single UTC allowance", async () => {
@@ -89,11 +128,13 @@ it.each([
   [429, "Too Many Requests", "temporary"],
   [401, "Unauthorized", "configuration"],
 ] as const)("classifies %i %s as %s", async (status, type, kind) => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
   const fetcher = vi
     .fn<typeof fetch>()
     .mockImplementation(async () => Response.json({ errors: [{ type }] }, { status }));
   const api = new XApi(env, fetcher);
   await expect(api.lookup("20")).rejects.toMatchObject({ kind });
+  expect(log).toHaveBeenCalledWith("X API request rejected", { host: "api.x.com", status, kind });
   if (kind === "unavailable") {
     await expect(api.lookup("20")).rejects.toMatchObject({ kind });
     expect(fetcher).toHaveBeenCalledTimes(1);

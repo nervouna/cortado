@@ -10,6 +10,7 @@ import {
   str,
   webUrl,
 } from "./content.js";
+import { USER_AGENT } from "./meta.js";
 
 function fallbackMedia(raw: Fields): Post["media"] {
   const result: Post["media"] = [];
@@ -75,7 +76,7 @@ export async function fetchFallback(id: string, fetcher: typeof fetch = fetch): 
   let response: Response;
   try {
     response = await fetcher(`https://api.fxtwitter.com/2/status/${id}`, {
-      headers: { Accept: "application/json" },
+      headers: { Accept: "application/json", "User-Agent": USER_AGENT },
       redirect: "manual",
       signal: AbortSignal.timeout(8000),
     });
@@ -85,14 +86,10 @@ export async function fetchFallback(id: string, fetcher: typeof fetch = fetch): 
   const result = fields(await response.json().catch(() => null));
   const raw = fields(result.status);
   const status = response.ok ? count(result.code) : response.status;
-  if (
-    status === 401 ||
-    status === 403 ||
-    raw.reason === "private" ||
-    fields(raw.author).protected === true
-  ) {
-    throw new Error("FxTwitter reports that this post is protected or access is restricted.");
-  }
+  if (raw.reason === "private" || fields(raw.author).protected === true)
+    throw new Error("FxTwitter reports that this post is protected.");
+  if (status === 401 || status === 403)
+    throw new Error(`FxTwitter rejected the request (status ${status}).`);
   if (raw.reason === "deleted") throw new Error("FxTwitter reports that this post was deleted.");
   if (status === 404)
     throw new Error("Post not found on FxTwitter. It was deleted or does not exist.");
