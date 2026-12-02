@@ -219,17 +219,32 @@ function excerpt(text: string, max: number): string {
   return end.trimEnd() + suffix;
 }
 
-export function renderPost(post: Post, maxChars = 24_000): string {
+export type ArticleFormat = "full" | "link";
+
+export function renderPost(
+  post: Post,
+  maxChars = 24_000,
+  articleFormat: ArticleFormat = "full",
+): string {
   const path = /^[A-Za-z0-9_]{1,15}$/.test(post.handle) ? post.handle : "i/web";
   const permalink = `https://x.com/${path}/status/${post.id}`;
+  const article = articleFormat === "link" ? post.article : undefined;
+  const link =
+    article?.id && /^[1-9]\d{0,18}$/.test(article.id)
+      ? `https://x.com/i/article/${article.id}`
+      : permalink;
   const who = [post.name, post.handle && `(@${post.handle})`].filter(Boolean).join(" ");
   const fallbackAuthor = post.authorId ? `Author ID ${post.authorId}` : "Author unavailable";
   const header = [
     `**${who || fallbackAuthor}**`,
-    [post.createdAt || "Time unavailable", `[Post](${permalink})`, `Source: ${post.source}`].join(
-      "  /  ",
-    ),
+    [
+      post.createdAt || "Time unavailable",
+      `[${article ? "Article" : "Post"}](${link})`,
+      `Source: ${post.source}`,
+    ].join("  /  "),
   ];
+  const start = header.join("\n");
+  if (article) return excerpt(`${start}\n\n### ${article.title || "Article"}`, maxChars);
   const metrics = Object.entries(post.metrics).filter((entry) => entry[1] !== undefined);
   const details = metrics.map(([name, value]) => `${value} ${name}`).join(", ");
   const footer = [details && `Engagement: ${details}`];
@@ -237,7 +252,7 @@ export function renderPost(post: Post, maxChars = 24_000): string {
     footer.push(`- ${item.type}: <${item.url}>${item.alt ? ` (alt: ${item.alt})` : ""}`);
   }
   if (post.quote) {
-    const quote = renderPost(post.quote, Math.min(3000, Math.floor(maxChars / 3)));
+    const quote = renderPost(post.quote, Math.min(3000, Math.floor(maxChars / 3)), articleFormat);
     footer.push(`Quoted post:\n${quote.replace(/^/gm, "> ")}`);
   } else if (post.quoteId) {
     footer.push(`Quoted post unavailable: <https://x.com/i/web/status/${post.quoteId}>`);
@@ -250,7 +265,6 @@ export function renderPost(post: Post, maxChars = 24_000): string {
       post.article.text || "[Article body unavailable from this source.]",
     );
   }
-  const start = header.join("\n");
   const available = Math.max(0, maxChars - start.length - 4);
   const bodyBudget = Math.max(available - tail.length, Math.floor(available / 2));
   const content = excerpt(body.filter(Boolean).join("\n\n"), bodyBudget);

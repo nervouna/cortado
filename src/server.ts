@@ -34,7 +34,8 @@ export function createServer(env: Env): McpServer {
     "read_thread",
     {
       title: "Read an author's thread",
-      description: "Follow the selected author's contiguous self-replies around this post.",
+      description:
+        "Follow the author's contiguous self-replies. Articles appear as titles and links.",
       inputSchema: z.object({ url }),
       annotations,
     },
@@ -45,7 +46,7 @@ export function createServer(env: Env): McpServer {
     {
       title: "Read a reply discussion",
       description:
-        "Read direct replies, optionally with second-level replies. Sort a bounded sample by engagement or newest first. The limit includes nested replies.",
+        "Read public replies with bot requests filtered. Popular ranks up to 100 X relevance candidates by engagement. Recent shows newest first. Search coverage is reported for each level. The limit includes nested replies.",
       inputSchema: z.object({
         url,
         sort: z.enum(["popular", "recent"]).optional(),

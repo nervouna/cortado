@@ -17,11 +17,13 @@ export interface SearchOptions {
   nextToken?: string;
   order?: "recency" | "relevancy";
   maxResults?: number;
+  replyCandidates?: boolean;
 }
 
 interface Page {
   posts: Post[];
   nextToken?: string;
+  partial?: boolean;
 }
 
 type CacheEntry = { page: Page } | { error: string };
@@ -29,6 +31,9 @@ type CacheEntry = { page: Page } | { error: string };
 const POST_MICROS = 5_000;
 const USER_MICROS = 10_000;
 const MAX_POSTS_WITH_REFERENCES = 4;
+const REPLY_CANDIDATE_FIELDS = {
+  "post.fields": "created_at,public_metrics,text,note_post,withheld",
+};
 const FIELDS = {
   "post.fields":
     "article,article_title,attachments,conversation_id,created_at,entities,note_post,public_metrics,text,withheld",
@@ -135,12 +140,19 @@ export class XApi {
       options.archive ? "/2/tweets/search/all" : "/2/tweets/search/recent",
       params,
       size,
+      options.replyCandidates,
     );
   }
 
-  private async request(path: string, params: Record<string, string>, size: number): Promise<Page> {
+  private async request(
+    path: string,
+    params: Record<string, string>,
+    size: number,
+    replyCandidates = false,
+  ): Promise<Page> {
     const url = new URL(path, "https://api.x.com");
-    url.search = new URLSearchParams({ ...FIELDS, ...params }).toString();
+    const projection = replyCandidates ? REPLY_CANDIDATE_FIELDS : FIELDS;
+    url.search = new URLSearchParams({ ...projection, ...params }).toString();
     const key = await cacheKey(url);
     const cached = await this.env.X_CACHE.get<CacheEntry>(key, "json");
     if (cached) {
@@ -153,7 +165,10 @@ export class XApi {
         "X_BEARER_TOKEN is missing. The official X API is required for this operation.",
       );
     const budget = this.env.PAID_BUDGET.getByName("x-reads");
-    const reserved = size * MAX_POSTS_WITH_REFERENCES * (POST_MICROS + USER_MICROS);
+    const costPerResult = replyCandidates
+      ? POST_MICROS
+      : MAX_POSTS_WITH_REFERENCES * (POST_MICROS + USER_MICROS);
+    const reserved = size * costPerResult;
     const reservation = await budget.reserve(reserved);
     if (!reservation)
       throw new XReadError(
@@ -218,7 +233,8 @@ export class XApi {
     const extra = items(includes.posts ?? includes.tweets);
     const actual =
       (data.length + extra.length) * POST_MICROS + items(includes.users).length * USER_MICROS;
-    if (errors.length === 0 || actual > reserved) await budget.settle(reservation, actual);
+    if (replyCandidates || errors.length === 0 || actual > reserved)
+      await budget.settle(reservation, actual);
     if (actual > reserved) {
       throw new XReadError(
         "budget",
@@ -226,6 +242,7 @@ export class XApi {
       );
     }
     const page: Page = { posts, nextToken: str(meta.next_token) || undefined };
+    if (errors.length > 0) page.partial = true;
     await this.env.X_CACHE.put(key, JSON.stringify({ page }), {
       expirationTtl: lookup ? 300 : 120,
     });

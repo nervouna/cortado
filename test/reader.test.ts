@@ -184,6 +184,44 @@ describe("single post", () => {
 });
 
 describe("author threads", () => {
+  it("links Articles and quoted Articles without their body or media", async () => {
+    const x = api();
+    const article = post("11", {
+      article: { id: "81", title: "Field guide", text: "Full Article body." },
+      media: [{ type: "photo", url: "https://cdn.example/cover.jpg" }],
+    });
+    const reply = post("12", {
+      parentId: "11",
+      quoteId: "11",
+      quote: article,
+      media: [{ type: "photo", url: "https://cdn.example/reply.jpg" }],
+    });
+    const untitled = post("13", {
+      parentId: "12",
+      article: { title: "", text: "Another Article body." },
+    });
+    x.lookup.mockResolvedValue(article);
+    x.search.mockResolvedValue({ posts: [reply, untitled] });
+    const thread = await readThread(x, status);
+    expect(thread).toContain("Showing 3 connected post(s)");
+    expect(thread.match(/\[Article\]\(https:\/\/x\.com\/i\/article\/81\)/g)).toHaveLength(2);
+    expect(thread).toContain("> ### Field guide");
+    expect(thread).toContain("[Article](https://x.com/writer/status/13)");
+    expect(thread).toContain("Source: X API");
+    expect(thread).toContain("Body of post 12.");
+    expect(thread).toContain("https://cdn.example/reply.jpg");
+    expect(thread).not.toContain("Article body.");
+    expect(thread).not.toContain("Body of post 11.");
+    expect(thread).not.toContain("https://cdn.example/cover.jpg");
+
+    const full = await readPost(x, status);
+    expect(full).toContain("Full Article body.");
+    expect(full).toContain("https://cdn.example/cover.jpg");
+    const replies = await readReplies(x, status);
+    expect(replies).toContain("> Full Article body.");
+    expect(replies).toContain("https://cdn.example/cover.jpg");
+  });
+
   it("walks backward from a middle post and forward through self-replies only", async () => {
     const x = api();
     const seed = post("13", { parentId: "12" });
@@ -252,6 +290,80 @@ describe("author threads", () => {
 });
 
 describe("reply discussion", () => {
+  const directPopular = "in_reply_to_tweet_id:11 -from:grok -from:threadreaderapp";
+
+  it("ranks older popular replies across four pages before enriching the selected posts", async () => {
+    const x = api();
+    const examples = new Map<string, Partial<Post>>([
+      ["190", { text: "@grok translate this", metrics: { likes: 1000 } }],
+      ["146", { text: "The article mentions @grok as an example.", metrics: { likes: 70 } }],
+      ["117", { metrics: { likes: 40, replies: 15, reposts: 12, quotes: 8 } }],
+    ]);
+    const newest = Date.parse("2018-05-06T00:00:00Z");
+    const full = Array.from({ length: 100 }, (_, index) => {
+      const offset = index === 25 ? 24 : index;
+      const id = String(200 - offset);
+      return post(id, {
+        parentId: "11",
+        createdAt: new Date(newest - offset * 1_000).toISOString(),
+        ...examples.get(id),
+      });
+    });
+    const candidates = full.map((reply) => ({
+      ...reply,
+      authorId: "",
+      name: "",
+      handle: "",
+      parentId: undefined,
+      conversationId: undefined,
+    }));
+    for (let i = 0; i < 4; i++) {
+      x.search.mockResolvedValueOnce({
+        posts: candidates.slice(i * 25, (i + 1) * 25),
+        nextToken: String(i + 2),
+        partial: i === 2,
+      });
+    }
+    x.lookup.mockImplementation(async (id) => {
+      if (id === "11") return post(id, { metrics: { replies: 400 } });
+      const reply = full.find((entry) => entry.id === id);
+      if (!reply) throw new Error(`Unknown post ${id}`);
+      return reply;
+    });
+
+    const result = await readReplies(x, status, { limit: 2 });
+    expect(x.search.mock.calls).toEqual(
+      [undefined, "2", "3", "4"].map((nextToken) => [
+        directPopular,
+        {
+          archive: true,
+          sinceId: "11",
+          order: "relevancy",
+          maxResults: 25,
+          replyCandidates: true,
+          nextToken,
+        },
+      ]),
+    );
+    expect(x.lookup.mock.calls).toEqual([["11"], ["117"], ["146"]]);
+    expect(result).toContain("Showing 2 of 98 sampled");
+    expect(result).toContain(
+      "Direct search requested X sort_order=relevancy and returned 99 unique candidates across 4 pages (more pages available).",
+    );
+    expect(result).toContain("partial results");
+    expect(result).toContain("publishing post reports 400 replies");
+    expect(result).toContain(
+      "Direct candidate times range from 2018-05-05T23:58:21.000Z to 2018-05-06T00:00:00.000Z.",
+    );
+    expect(result).toContain("Cortado filtered 1 bot");
+    expect(result).toContain("Body of post 117.");
+    expect(result).toContain("The article mentions @grok as an example.");
+    expect(result.indexOf("Body of post 117.")).toBeLessThan(
+      result.indexOf("The article mentions"),
+    );
+    expect(result).not.toContain("@grok translate this");
+  });
+
   it("ranks sampled direct replies by engagement on a historical post", async () => {
     const x = api();
     x.lookup.mockResolvedValue(post("11"));
@@ -268,7 +380,7 @@ describe("reply discussion", () => {
     expect(result).not.toContain("Body of post 12.");
     expect(result).toContain("Showing 1 of 2 sampled");
     expect(x.search).toHaveBeenCalledWith(
-      "in_reply_to_tweet_id:11",
+      directPopular,
       expect.objectContaining({ archive: true, sinceId: "11", order: "relevancy" }),
     );
   });
@@ -289,26 +401,46 @@ describe("reply discussion", () => {
     expect(x.lookup.mock.calls).toEqual([["11"], ["90"]]);
   });
 
-  it("uses recent search for a fresh post and counts children within the same limit", async () => {
-    const x = api();
-    x.lookup.mockResolvedValue(post("11", { createdAt: new Date().toISOString() }));
-    x.search.mockResolvedValueOnce({
-      posts: [post("12", { parentId: "11" }), post("13", { parentId: "11" })],
-    });
-    x.search.mockResolvedValueOnce({
-      posts: [post("15", { parentId: "13" }), post("16", { parentId: "15" })],
-    });
-    const result = await readReplies(x, status, { sort: "recent", limit: 2, include_nested: true });
-    expect(result).toContain("Body of post 13.");
-    expect(result).toContain("**Reply to 13**");
-    expect(result).toContain("Body of post 15.");
-    expect(result).not.toContain("Body of post 16.");
-    expect(result).not.toContain("Body of post 12.");
-    expect(x.search).toHaveBeenCalledWith(
-      "in_reply_to_tweet_id:11",
-      expect.objectContaining({ archive: false, order: "recency" }),
-    );
-  });
+  it.each(["recent", "popular"] as const)(
+    "sorts %s replies within each level and enforces the total limit",
+    async (sort) => {
+      const x = api();
+      x.lookup.mockResolvedValue(post("11", { createdAt: new Date().toISOString() }));
+      x.search.mockResolvedValueOnce({
+        posts: [
+          post("12", { parentId: "11", metrics: { likes: 15 } }),
+          post("13", { parentId: "11" }),
+        ],
+      });
+      const parentId = sort === "recent" ? "13" : "12";
+      x.search.mockResolvedValueOnce({
+        posts: [
+          post("15", { parentId, metrics: { likes: 10 } }),
+          post("16", { parentId }),
+          post("17", { parentId: "16", metrics: { likes: 20 } }),
+          post("18", { parentId, handle: "ThreadReaderApp", metrics: { likes: 30 } }),
+        ],
+        partial: true,
+      });
+      const result = await readReplies(x, status, { sort, limit: 2, include_nested: true });
+      const childId = sort === "recent" ? "16" : "15";
+      const order = sort === "recent" ? "recency" : "relevancy";
+      expect(result).toContain(`Body of post ${parentId}.`);
+      expect(result).toContain(`**Reply to ${parentId}**`);
+      expect(result).toContain(`Body of post ${childId}.`);
+      expect(result.match(/Source: X API/g)).toHaveLength(2);
+      expect(result).toContain(`Second-level search requested X sort_order=${order}`);
+      expect(result).toContain("partial results");
+      expect(result).toContain("Cortado filtered 1 bot");
+      expect(x.search.mock.calls[0]?.[1]).toMatchObject({ archive: false, order });
+      const otherId = sort === "recent" ? "12" : "13";
+      expect(x.search.mock.calls[1]).toEqual([
+        `in_reply_to_tweet_id:${parentId} OR in_reply_to_tweet_id:${otherId}`,
+        expect.objectContaining({ archive: false, order, maxResults: 10 }),
+      ]);
+      expect(x.search).toHaveBeenCalledTimes(2);
+    },
+  );
 
   it("defaults to eight direct replies and deduplicates overlapping pages", async () => {
     const x = api();
@@ -319,6 +451,82 @@ describe("reply discussion", () => {
     const result = await readReplies(x, status);
     expect(result).toContain("Showing 8 of 10 sampled");
     expect(x.search).toHaveBeenCalledTimes(2);
+  });
+
+  it("continues past empty pages and reports a repeated cursor without searching again", async () => {
+    const x = api();
+    x.lookup.mockResolvedValue(post("11"));
+    x.search.mockResolvedValueOnce({ posts: [], nextToken: "2" });
+    x.search.mockResolvedValueOnce({ posts: [post("12", { parentId: "11" })], nextToken: "2" });
+    const result = await readReplies(x, status);
+    expect(x.search.mock.calls.map(([, options]) => options.nextToken)).toEqual([undefined, "2"]);
+    expect(result).toContain("Body of post 12.");
+    expect(result).toContain("pagination stopped on a repeated cursor");
+    expect(result).not.toContain("more pages available");
+  });
+
+  it("distinguishes filtered discussions from empty results and skips their second-level searches", async () => {
+    const x = api();
+    x.lookup.mockResolvedValue(post("11"));
+    x.search.mockResolvedValueOnce({
+      posts: [post("12", { parentId: "11", text: "@grok translate this" })],
+    });
+    const result = await readReplies(x, status, { include_nested: true });
+    expect(result).toContain("Cortado filtered 1 bot");
+    expect(result).toContain("pagination exhausted");
+    expect(result).toContain("No direct replies remained after filtering");
+    expect(result).not.toContain("X returned no visible direct replies");
+    expect(x.search).toHaveBeenCalledTimes(1);
+    expect(x.lookup.mock.calls).toEqual([["11"]]);
+  });
+
+  it("rechecks selected replies and keeps children of excluded parents out of the result", async () => {
+    const x = api();
+    x.search.mockResolvedValueOnce({
+      posts: ["90", "80", "70", "60", "50"].map((id) =>
+        post(id, { handle: "", authorId: "", name: "" }),
+      ),
+    });
+    x.search.mockResolvedValueOnce({ posts: [post("95", { parentId: "90" })] });
+    x.lookup.mockImplementation(async (id) => {
+      if (id === "11") return post(id);
+      if (id === "90") return post(id, { parentId: "11", handle: "grok" });
+      if (id === "80") return post(id, { parentId: "99" });
+      if (id === "70") throw new XReadError("unavailable", "This reply was deleted.");
+      return post(id, { parentId: "11" });
+    });
+    const result = await readReplies(x, status, { limit: 2, include_nested: true });
+    expect(result).toContain("Body of post 60.");
+    expect(result).toContain("Body of post 50.");
+    for (const id of ["90", "80", "70", "95"]) expect(result).not.toContain(`Body of post ${id}.`);
+    expect(result).toContain("Cortado filtered 1 bot");
+    expect(result).toContain("Could not verify 2 direct candidates during post lookup.");
+  });
+
+  it("propagates a later page's budget error instead of returning a shorter sample", async () => {
+    const x = api();
+    const error = new XReadError("budget", "Daily budget exhausted on page three.");
+    x.lookup.mockResolvedValue(post("11"));
+    x.search.mockResolvedValueOnce({ posts: [post("12", { parentId: "11" })], nextToken: "2" });
+    x.search.mockResolvedValueOnce({ posts: [], nextToken: "3" });
+    x.search.mockRejectedValueOnce(error);
+    await expect(readReplies(x, status, { limit: 1 })).rejects.toBe(error);
+    expect(x.search.mock.calls.map(([, options]) => options.order)).toEqual([
+      "relevancy",
+      "relevancy",
+      "relevancy",
+    ]);
+    expect(x.lookup.mock.calls).toEqual([["11"]]);
+  });
+
+  it("propagates the budget error when enriching a selected candidate", async () => {
+    const x = api();
+    const error = new XReadError("budget", "Daily budget exhausted before lookup.");
+    x.lookup.mockResolvedValueOnce(post("11")).mockRejectedValueOnce(error);
+    x.search.mockResolvedValueOnce({ posts: [post("12", { handle: "", name: "", authorId: "" })] });
+    await expect(readReplies(x, status)).rejects.toBe(error);
+    expect(x.search).toHaveBeenCalledTimes(1);
+    expect(x.lookup.mock.calls).toEqual([["11"], ["12"]]);
   });
 
   it("distinguishes an empty visible discussion from a budget error", async () => {

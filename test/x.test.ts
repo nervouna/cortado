@@ -120,6 +120,75 @@ it("preserves page boundaries, archive lower bounds and empty responses in KV", 
   expect(urls[2]?.pathname).toBe("/2/tweets/search/recent");
 });
 
+it("requests 100 reply candidates without expansions when only 50 cents remain", async () => {
+  const budget = env.PAID_BUDGET.getByName("x-reads");
+  expect(await budget.reserve(1_500_000)).toBeTruthy();
+  const data = Array.from({ length: 100 }, (_, index) => ({
+    id: String(index + 1),
+    text: "Reply",
+    public_metrics: { like_count: index },
+  }));
+  const fetcher = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ data }));
+  const api = new XApi(env, fetcher);
+  const result = await api.search("in_reply_to_tweet_id:20", {
+    archive: false,
+    maxResults: 100,
+    order: "relevancy",
+    replyCandidates: true,
+  });
+  expect(result.posts).toHaveLength(100);
+  expect(result.posts[99]?.metrics.likes).toBe(99);
+  const params = new URL(String(fetcher.mock.calls[0]?.[0])).searchParams;
+  expect(params.get("max_results")).toBe("100");
+  expect(params.get("sort_order")).toBe("relevancy");
+  expect(params.get("post.fields")?.split(",").sort()).toEqual([
+    "created_at",
+    "note_post",
+    "public_metrics",
+    "text",
+    "withheld",
+  ]);
+  expect(params.has("expansions")).toBe(false);
+  expect(params.has("user.fields")).toBe(false);
+  expect(params.has("media.fields")).toBe(false);
+  expect(await budget.reserve(1)).toBeNull();
+});
+
+it("caches partial candidate pages separately from expanded search results", async () => {
+  const fetcher = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(
+      Response.json({
+        data: [post],
+        errors: [{ title: "An unavailable post was omitted" }],
+        meta: { next_token: "page-2" },
+      }),
+    )
+    .mockResolvedValueOnce(Response.json({ data: [post], includes: { users: [user] } }));
+  const api = new XApi(env, fetcher);
+  const query = "in_reply_to_tweet_id:20";
+  const candidates = { archive: true, replyCandidates: true };
+  const page = await api.search(query, candidates);
+  expect(page).toMatchObject({ posts: [{ id: "20" }], nextToken: "page-2", partial: true });
+  expect((await api.search(query, { archive: true })).posts[0]?.handle).toBe("reader");
+  expect(await api.search(query, candidates)).toEqual(page);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(await env.PAID_BUDGET.getByName("x-reads").reserve(1_980_000)).toBeTruthy();
+});
+
+it("pauses paid reads when X returns unrequested expansions for a full candidate page", async () => {
+  const data = Array.from({ length: 10 }, (_, index) => ({ id: String(index + 1), text: "Reply" }));
+  const fetcher = vi
+    .fn<typeof fetch>()
+    .mockResolvedValue(Response.json({ data, includes: { users: [user] } }));
+  const api = new XApi(env, fetcher);
+  await expect(
+    api.search("in_reply_to_tweet_id:20", { archive: false, replyCandidates: true }),
+  ).rejects.toMatchObject({ kind: "budget" });
+  await expect(api.lookup("21")).rejects.toMatchObject({ kind: "budget" });
+  expect(fetcher).toHaveBeenCalledTimes(1);
+});
+
 it.each([
   [404, "Resource not found", "unavailable"],
   [200, "https://api.x.com/2/problems/resource-not-found", "unavailable"],
