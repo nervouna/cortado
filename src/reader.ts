@@ -1,0 +1,304 @@
+import { matchesArticle, type Post, renderPost } from "./content.js";
+import { fetchFallback } from "./fallback.js";
+import { type PostUrl, parsePostUrl } from "./urls.js";
+import { type XApi, XReadError } from "./x.js";
+
+type Api = Pick<XApi, "lookup" | "search">;
+type SearchOptions = Parameters<XApi["search"]>[1];
+export interface ReplyOptions {
+  sort?: "popular" | "recent";
+  limit?: number;
+  include_nested?: boolean;
+}
+
+const PAGE_SIZE = 10;
+const MAX_THREAD_POSTS = 20;
+const MAX_ANCESTOR_LOOKUPS = 4;
+const MAX_NESTED_PARENTS = 8;
+const POST_PAGE_CHARS = 16_000;
+
+async function sample(api: Api, query: string, options: SearchOptions) {
+  const posts = new Map<string, Post>();
+  let nextToken: string | undefined;
+  for (let page = 0; page < 2; page++) {
+    const result = await api.search(query, { maxResults: PAGE_SIZE, ...options, nextToken });
+    for (const post of result.posts) posts.set(post.id, post);
+    nextToken = result.nextToken;
+    if (!nextToken) break;
+  }
+  return { posts: [...posts.values()], hasMore: Boolean(nextToken) };
+}
+
+async function resolvePost(
+  api: Api,
+  link: PostUrl,
+  fallback?: typeof fetchFallback,
+): Promise<Post> {
+  if (link.kind === "post") return api.lookup(link.id);
+  const query = `url:"x.com/i/article/${link.id}" OR url:"twitter.com/i/article/${link.id}"`;
+  let nextToken: string | undefined;
+  const checked = new Set<string>();
+  for (let page = 0; page < 2; page++) {
+    const result = await api.search(query, {
+      archive: true,
+      maxResults: PAGE_SIZE,
+      nextToken,
+    });
+    const publisher = result.posts.find((post) => matchesArticle(post, link.id));
+    if (publisher) return publisher;
+    if (fallback) {
+      for (const candidate of result.posts) {
+        if (checked.size >= 2) break;
+        if (!candidate.article || candidate.article.id || checked.has(candidate.id)) continue;
+        checked.add(candidate.id);
+        const other = await fallback(candidate.id).catch(() => undefined);
+        if (other?.id === candidate.id && matchesArticle(other, link.id)) {
+          return candidate.article.text ? candidate : other;
+        }
+      }
+    }
+    nextToken = result.nextToken;
+    if (!nextToken) break;
+  }
+  throw new XReadError(
+    "unavailable",
+    "No publishing post for this Article was verified in the archive search results. It may be private, deleted, or unindexed. Try the author's status URL.",
+  );
+}
+
+function postPage(post: Post, offset: number): string {
+  const text = renderPost(post, Number.POSITIVE_INFINITY);
+  if (offset === 0 && text.length <= POST_PAGE_CHARS) return text;
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset >= text.length) {
+    throw new Error("The offset is outside this post. Start with offset 0.");
+  }
+  let end = Math.min(offset + POST_PAGE_CHARS, text.length);
+  const finalUnit = text.charCodeAt(end - 1);
+  if (end < text.length && finalUnit >= 0xd800 && finalUnit <= 0xdbff) end--;
+  const header = `Post ${post.id} from ${post.source} (characters ${offset + 1}–${end} of ${text.length})`;
+  const next = end < text.length ? `\n\nContinue with read_post and offset ${end}.` : "";
+  return `${header}\n\n${text.slice(offset, end)}${next}`;
+}
+
+async function hydrateQuotes(api: Api, posts: Post[]): Promise<Post[]> {
+  const lookedUp = new Map<string, Post | null>();
+  const result: Post[] = [];
+  for (const post of posts) {
+    const id = post.quoteId;
+    if (!id || post.source !== "X API") {
+      result.push(post);
+      continue;
+    }
+    let quote = post.quote;
+    if (
+      !quote?.handle ||
+      !quote.name ||
+      !quote.createdAt ||
+      !(quote.text || quote.article?.text || quote.media.length)
+    ) {
+      let found = lookedUp.get(id);
+      if (found === undefined) {
+        try {
+          found = await api.lookup(id);
+        } catch (error) {
+          if (!(error instanceof XReadError) || error.kind !== "unavailable") throw error;
+          found = null;
+        }
+        lookedUp.set(id, found);
+      }
+      quote = found ?? undefined;
+    }
+    if (quote) quote = { ...quote, quote: undefined, quoteId: undefined };
+    result.push({ ...post, quote });
+  }
+  return result;
+}
+
+export async function readPost(api: Api, url: string, fallback = fetchFallback, offset = 0) {
+  const link = parsePostUrl(url);
+  let post: Post;
+  try {
+    post = await resolvePost(api, link, fallback);
+  } catch (error) {
+    if (
+      link.kind !== "post" ||
+      !(error instanceof XReadError) ||
+      (error.kind !== "temporary" && error.kind !== "configuration")
+    )
+      throw error;
+    post = await fallback(link.id);
+  }
+
+  if (post.source === "X API" && post.article && !post.article.text) {
+    const other = await fallback(post.id).catch(() => undefined);
+    const expectedArticle = link.kind === "article" ? link.id : post.article.id;
+    if (
+      other?.article?.text &&
+      other.id === post.id &&
+      (!expectedArticle || matchesArticle(other, expectedArticle))
+    ) {
+      post = other;
+    }
+  }
+  const [withQuote] = await hydrateQuotes(api, [post]);
+  return postPage(withQuote ?? post, offset);
+}
+
+function needsArchive(post: Post): boolean {
+  const age = Date.now() - Date.parse(post.createdAt);
+  return !Number.isFinite(age) || age > 6 * 86_400_000;
+}
+
+function oldestFirst(a: Post, b: Post): number {
+  const difference = Date.parse(a.createdAt) - Date.parse(b.createdAt);
+  return difference || a.id.length - b.id.length || a.id.localeCompare(b.id);
+}
+
+function renderCollection(posts: Post[]): string[] {
+  const chars = Math.min(2400, Math.floor(12_000 / Math.max(1, posts.length)));
+  return posts.map((post) => renderPost(post, chars));
+}
+
+export async function readThread(api: Api, url: string) {
+  const target = await resolvePost(api, parsePostUrl(url));
+  if (!target.authorId || !target.conversationId) {
+    throw new Error("X did not return the author or conversation ID needed to verify this thread.");
+  }
+  const rootId = target.conversationId;
+  const authorFilter = /^[A-Za-z0-9_]{1,15}$/.test(target.handle) ? ` from:${target.handle}` : "";
+  const result = await sample(api, `conversation_id:${rootId}${authorFilter}`, {
+    archive: rootId !== target.id || needsArchive(target),
+    sinceId: rootId,
+    order: "recency",
+  });
+  const belongsToAuthor = (post: Post) =>
+    post.authorId === target.authorId && post.conversationId === rootId;
+  const candidates = result.posts.filter(belongsToAuthor);
+  if (result.hasMore && !candidates.some((post) => post.parentId === target.id)) {
+    const direct = await api.search(`in_reply_to_tweet_id:${target.id}${authorFilter}`, {
+      archive: needsArchive(target),
+      sinceId: target.id,
+      maxResults: PAGE_SIZE,
+    });
+    candidates.push(...direct.posts.filter(belongsToAuthor));
+  }
+  const known = new Map(candidates.map((post) => [post.id, post]));
+  known.set(target.id, target);
+  let cursor = target;
+  const seen = new Set([target.id]);
+  const ancestors: Post[] = [];
+  const notes: string[] = [];
+  let lookups = 0;
+  while (cursor.parentId && !seen.has(cursor.parentId)) {
+    let parent = known.get(cursor.parentId);
+    if (!parent) {
+      if (lookups === MAX_ANCESTOR_LOOKUPS) {
+        notes.push("The ancestor lookup limit was reached.");
+        break;
+      }
+      lookups++;
+      try {
+        parent = await api.lookup(cursor.parentId);
+      } catch (error) {
+        if (!(error instanceof XReadError) || error.kind !== "unavailable") throw error;
+        notes.push("An earlier parent post is unavailable.");
+        break;
+      }
+    }
+    if (parent.authorId !== target.authorId || parent.conversationId !== rootId) break;
+    ancestors.push(parent);
+    seen.add(parent.id);
+    cursor = parent;
+  }
+
+  const descendants = [target];
+  for (const post of descendants) {
+    for (const reply of candidates) {
+      if (reply.parentId !== post.id || seen.has(reply.id)) continue;
+      seen.add(reply.id);
+      descendants.push(reply);
+    }
+  }
+  const later = descendants.slice(1).sort(oldestFirst);
+  const earlierLimit = Math.max(5, MAX_THREAD_POSTS - 1 - later.length);
+  const earlier = ancestors.slice(0, earlierLimit).reverse();
+  const posts = [...earlier, target, ...later].slice(0, MAX_THREAD_POSTS);
+  if (result.hasMore) {
+    notes.push(
+      "More search results exist beyond the two-page sample. To continue from any displayed post, pass its link to read_thread.",
+    );
+  }
+  if (posts.length < seen.size) notes.push(`Output is limited to ${MAX_THREAD_POSTS} posts.`);
+  return [
+    "# Author thread",
+    `Showing ${posts.length} connected post(s), oldest first. Requested post: ${target.id}.`,
+    ...notes,
+    ...renderCollection(await hydrateQuotes(api, posts)),
+  ].join("\n\n");
+}
+
+function engagement(post: Post): number {
+  const { likes = 0, replies = 0, reposts = 0, quotes = 0 } = post.metrics;
+  return likes + replies + reposts + quotes;
+}
+
+export async function readReplies(api: Api, url: string, options: ReplyOptions = {}) {
+  const limit = options.limit ?? 8;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 20)
+    throw new Error("limit must be an integer from 1 to 20.");
+  const sort = options.sort ?? "popular";
+  const target = await resolvePost(api, parsePostUrl(url));
+  const searchOptions: SearchOptions = {
+    archive: needsArchive(target),
+    sinceId: target.id,
+    order: sort === "popular" ? "relevancy" : "recency",
+  };
+  const compare = (a: Post, b: Post) => {
+    if (sort === "popular") {
+      const difference = engagement(b) - engagement(a);
+      if (difference) return difference;
+    }
+    return oldestFirst(b, a);
+  };
+
+  const direct = await sample(api, `in_reply_to_tweet_id:${target.id}`, searchOptions);
+  const ranked = direct.posts.filter((post) => post.parentId === target.id).sort(compare);
+  const parents = ranked.slice(0, limit);
+  const children = new Map<string, Post[]>();
+  let more = direct.hasMore;
+  let sampled = ranked.length;
+  const nestUnder = parents.slice(0, MAX_NESTED_PARENTS);
+  if (options.include_nested && limit > 1 && nestUnder.length) {
+    const query = nestUnder.map((post) => `in_reply_to_tweet_id:${post.id}`).join(" OR ");
+    const nested = await sample(api, query, searchOptions);
+    more ||= nested.hasMore;
+    const parentIds = new Set(nestUnder.map((post) => post.id));
+    for (const child of nested.posts.sort(compare)) {
+      if (!child.parentId || !parentIds.has(child.parentId)) continue;
+      const group = children.get(child.parentId) ?? [];
+      group.push(child);
+      children.set(child.parentId, group);
+      sampled++;
+    }
+    more ||= ranked.length > MAX_NESTED_PARENTS;
+  }
+  const rows: Post[] = [];
+  for (const parent of parents) rows.push(parent, ...(children.get(parent.id) ?? []));
+  const selected = rows.slice(0, limit);
+  const rendered = renderCollection(await hydrateQuotes(api, selected)).map((text, index) => {
+    const post = selected[index];
+    return post && post.parentId !== target.id ? `**Reply to ${post.parentId}**\n\n${text}` : text;
+  });
+  const sorting = sort === "popular" ? "by likes + replies + reposts + quotes" : "newest first";
+  const notes = [
+    `# Replies to post ${target.id}`,
+    `Showing ${selected.length} of ${sampled} sampled replies, sorted ${sorting} within each level.`,
+  ];
+  if (options.include_nested)
+    notes.push(
+      `Second-level replies follow their parent; up to ${MAX_NESTED_PARENTS} parents are searched.`,
+    );
+  if (more || sampled > limit) notes.push("Additional replies may exist outside this selection.");
+  if (!selected.length) notes.push("X returned no visible direct replies.");
+  return [...notes, ...rendered].join("\n\n");
+}
