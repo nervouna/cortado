@@ -21,6 +21,7 @@ it("uses the current projection, caches normalized results and bills the returne
   expect((await api.lookup("20")).handle).toBe("reader");
   expect((await api.lookup("20")).source).toBe("X API");
   expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(fetcher.mock.contexts[0]).toBeUndefined();
   const [input, init] = fetcher.mock.calls[0] ?? [];
   const url = new URL(String(input));
   expect(url.origin + url.pathname).toBe("https://api.x.com/2/tweets/20");

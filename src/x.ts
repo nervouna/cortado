@@ -163,7 +163,8 @@ export class XApi {
     let response: Response;
     let body: unknown;
     try {
-      response = await this.fetcher(url.href, {
+      const fetcher = this.fetcher;
+      response = await fetcher(url.href, {
         headers: { Authorization: `Bearer ${this.env.X_BEARER_TOKEN}`, "User-Agent": USER_AGENT },
         signal: AbortSignal.timeout(12_000),
         redirect: "manual",
