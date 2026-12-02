@@ -12,9 +12,9 @@ Read a public X post, follow the author's thread, or bring a slice of the replie
 
 All three tools take a `url`. Paste the link as copied from X, including query parameters. Links on `x.com`, `twitter.com`, their mobile hosts, and `/i/web/status/` links are supported. For a native `/i/article/` link, `read_post` looks for the publishing post. If X cannot resolve it, use the publishing post's status URL. Results are Markdown with attribution, timestamps, expanded links, and engagement counts where the source supplies them.
 
-Popular replies are ranked within the retrieved sample by their total likes, replies, reposts, and quotes. Recent sorts replies newest first. Nested replies appear under their parent.
+For `popular`, Cortado requests up to 100 direct replies in X Search relevance order, filters calls to known bots, and ranks the candidates by likes + replies + reposts + quotes. `recent` samples up to 20 newest direct replies. Each result reports how many candidates X returned, their time range, whether another search page exists, and how many bot calls or replies Cortado filtered. The reply count on the publishing post may include replies outside the search results. Optional second-level replies appear under their parent with their own search coverage. In author threads, an Article appears as a title and link. Use `read_post` for its full text and media.
 
-The primary source is X API v2. Single-post reads can fall back to FxTwitter, with the source identified in the result. Thread and discussion reads use the official API. Cloudflare KV caches paid reads. A daily spending limit guards cache misses. See the [design notes](docs/design.md) for search coverage, Article availability, and billing assumptions.
+The primary source is X API v2. Single-post reads can fall back to FxTwitter, with the source identified in the result. Thread and discussion reads use the official API. Cortado caches posts and Articles for 24 hours and reply lists and thread searches for 30 minutes. Engagement counts reflect the time of the cached read. When the remaining daily budget cannot cover a refresh, Cortado can serve a saved result for up to seven more days. The result shows its cache time in UTC and the reason it was not refreshed. A request with no usable snapshot returns a budget error. See the [design notes](docs/design.md) for coverage and billing.
 
 ## Connect a client
 
@@ -79,7 +79,7 @@ Set the secrets in the ignored `.dev.vars` file when testing real sign-in or X r
 The [launch issue](https://github.com/nervouna/cortado/issues/1) tracks the first hosted deployment and the owner’s Claude and ChatGPT connection checks.
 
 1. Set `PUBLIC_ORIGIN` in [wrangler.jsonc](wrangler.jsonc) to the HTTPS origin for your Worker, without a trailing slash. The default uses `workers.dev`. For a custom domain, bind it to the Worker in Cloudflare and set `PUBLIC_ORIGIN` to that domain.
-2. Review `DAILY_BUDGET_CENTS` in the same file. The default is 200 US cents per UTC day. Set it to `0` to disable new paid reads. Cached results remain available.
+2. Review `DAILY_BUDGET_CENTS` in the same file. The default is USD 5 per UTC day (500 cents). Set it to `0` to disable new paid reads. Cached results remain available.
 3. Prepare the Worker secrets. Generate an owner password of at least 16 characters and obtain an app-only bearer token from a funded X developer app. For the first deployment, put `OAUTH_OWNER_PASSWORD` and `X_BEARER_TOKEN` in an ignored `.env.production` file. Wrangler uploads the values as encrypted secrets. [Cloudflare Worker secrets](https://developers.cloudflare.com/workers/configuration/secrets/)
 
 4. Sign in to the target Cloudflare account and deploy from the branch with the deployment PR:
@@ -91,9 +91,9 @@ The [launch issue](https://github.com/nervouna/cortado/issues/1) tracks the firs
 
    Wrangler provisions two KV namespaces (`OAUTH_KV`, `X_CACHE`) and the SQLite-backed `PAID_BUDGET` Durable Object. [Cloudflare resource provisioning](https://developers.cloudflare.com/changelog/post/2025-10-24-automatic-resource-provisioning/)
 
-5. On subsequent releases, run `npm run deploy`. After Wrangler publishes a version, the command runs four live MCP calls against that deployment and posts their results and the Worker version to the branch's PR using the authenticated GitHub CLI. Set `CORTADO_SMOKE_PR` to select a PR by number. A failed smoke test exits nonzero after publishing its results. The Worker version is already live at that point.
+5. On subsequent releases, run `npm run deploy`. After Wrangler publishes a version, the command reads @jack's first post from X once, then reads it again from KV. The check requires matching content and verifies the upstream request and cache hit counts returned by the Worker. It posts those counts and the Worker version to the branch's PR using the authenticated GitHub CLI. Set `CORTADO_SMOKE_PR` to select a PR by number. A failed smoke test exits nonzero after publishing its results. The Worker version is already live at that point.
 
-Run `npm run smoke` to repeat the four calls independently. The checks read @jack's first post and @addyosmani's Article, then read replies and the author's thread for the Article. Allow for official X API charges on cache misses. The standalone command defaults to the Cortado endpoint above. Set `CORTADO_MCP_URL` for another deployment or a custom domain. In a terminal, open the printed loopback address on the same machine and authorize with the owner password. For a noninteractive run, supply a current Cortado OAuth access token for that endpoint in `CORTADO_MCP_ACCESS_TOKEN`. Use `npm run smoke -- --report-pr` to post a repeated check. GitHub receives only the per-case results.
+Run `npm run smoke` to repeat the live read and cache replay. To run the full five-case suite on demand, use `npm run smoke -- --full`. It also checks @addyosmani's Article, recent and popular replies, and the author's thread. Both modes use the same daily budget. The full suite can make multiple paid X calls on cache misses. The standalone command defaults to the Cortado endpoint above. Set `CORTADO_MCP_URL` for another deployment or a custom domain. In a terminal, open the printed loopback address on the same machine and authorize with the owner password. For a noninteractive run, supply a current Cortado OAuth access token for that endpoint in `CORTADO_MCP_ACCESS_TOKEN`. Use `npm run smoke -- --report-pr` to post a repeated check. GitHub receives only the per-case results.
 
 ## Contributing and license
 

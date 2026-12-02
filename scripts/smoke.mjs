@@ -4,6 +4,9 @@ import { authorizeOwner } from "./smoke.oauth.mjs";
 const jack = "https://x.com/jack/status/20";
 const articleId = "2128026328871952420";
 const article = `https://x.com/addyosmani/status/${articleId}`;
+const articleTitle = "Your Ambition is your Agent's Bottleneck.";
+const readModeKey = "io.github.nervouna.cortado/read-mode";
+const readStatsKey = "io.github.nervouna.cortado/read-stats";
 
 class SmokeFailure extends Error {}
 
@@ -14,10 +17,7 @@ function check(condition, message) {
 function verifyArticle(text, posts) {
   check(posts[0]?.url === article, "Missing Article publishing post or its source.");
   const heading = /^### (.+)\n\n/m.exec(text);
-  check(
-    heading?.[1] === "Your Ambition is your Agent's Bottleneck.",
-    "Missing expected Article title.",
-  );
+  check(heading?.[1] === articleTitle, "Missing expected Article title.");
   const afterHeading = text.slice(heading.index + heading[0].length);
   const [body] = afterHeading.split(
     /^(?:Engagement:|Quoted post(?: unavailable)?:|- [^\n]+: <https?:\/\/|Continue with read_post and offset )/m,
@@ -32,21 +32,130 @@ function verifyArticle(text, posts) {
   return `Article body present (${body.trim().length} characters on this page).`;
 }
 
-function verifyReplies(text, posts) {
-  check(text.startsWith(`# Replies to post ${articleId}\n`), "Missing reply discussion heading.");
-  const count =
-    /^Showing (\d+) of \d+ sampled replies, sorted newest first within each level\.$/m.exec(text);
-  check(
-    count && Number(count[1]) === posts.length && posts.length <= 3,
-    "Incorrect reply count or sort.",
+function parsePosts(text) {
+  const header =
+    /^\*\*(?<author>[^\n]+)\*\*\n(?<time>\d{4}-\d\d-\d\dT[\d:.]+Z|Time unavailable) {2}\/ {2}\[(?<kind>Post|Article)\]\((?<url>https:\/\/x\.com\/(?:(?:\w{1,15}|i\/web)\/status|i\/article)\/[1-9]\d{0,18})\) {2}\/ {2}Source: (?<source>X API|FxTwitter)$/gm;
+  const matches = Array.from(text.matchAll(header));
+  return matches.map((match, index) => ({
+    ...match.groups,
+    body: text.slice(match.index + match[0].length, matches[index + 1]?.index).trim(),
+  }));
+}
+
+function replyScore(body) {
+  const row =
+    /^Engagement: (\d+ (?:likes|replies|reposts|quotes|bookmarks|views)(?:, \d+ (?:likes|replies|reposts|quotes|bookmarks|views))*)$/gm;
+  const metrics = Array.from(body.matchAll(row)).at(-1)?.[1];
+  check(metrics, "Missing reply engagement metrics.");
+  const values = Object.fromEntries(
+    metrics.split(", ").map((metric) => {
+      const [count, name] = metric.split(" ");
+      return [name, Number(count)];
+    }),
   );
-  if (!posts.length) {
+  const { likes, replies, reposts, quotes } = values;
+  check(
+    [likes, replies, reposts, quotes].every(Number.isSafeInteger),
+    "Incomplete reply engagement metrics.",
+  );
+  return { likes, total: likes + replies + reposts + quotes };
+}
+
+function isBotRequest(body) {
+  const text = body
+    .split(/\n\n(?:Engagement:|Quoted post(?: unavailable)?:|- [^\n]+: <https?:\/\/)/, 1)[0]
+    .trim();
+  const mentions = /^(?:@\w+[\s,，:：]*)+/.exec(text);
+  if (!mentions || !/@(?:grok|threadreaderapp|bot)\b/i.test(mentions[0])) return false;
+  const prompt = text.slice(mentions[0].length);
+  if (!prompt) return true;
+  if (
+    /^(?:(?:please|kindly)\s+)?(?:review this|translate|summari[sz]e|unroll|traduce|résume)\b/iu.test(
+      prompt,
+    )
+  )
+    return true;
+  return /^(?:翻[译譯]|[总總][结結])(?:$|[\s一下成。！？])|^(?:逐字[繁简簡][体體]中文[给給]我|中文版翻[译譯]一下|整理好翻[译譯]好全文[给給]我)(?:$|[\s，,。.!！?？])/u.test(
+    prompt,
+  );
+}
+
+function verifyReplies(text, posts, { sort, limit }) {
+  const intro = text.split(/^\*\*[^\n]+\*\*\n/m, 1)[0];
+  check(intro.startsWith(`# Replies to post ${articleId}\n`), "Missing reply discussion heading.");
+  const popular = sort === "popular";
+  const count =
+    /^Showing (\d+) of (\d+) sampled replies, sorted (newest first|by likes \+ replies \+ reposts \+ quotes) within each level\.$/m.exec(
+      intro,
+    );
+  const search =
+    /^Direct search requested X sort_order=(recency|relevancy) and returned (\d+) unique candidates across [1-9]\d* pages? \((?:pagination exhausted|more pages available|pagination stopped on a repeated cursor)\)\.(?: X also reported partial results\.)?$/m.exec(
+      intro,
+    );
+  const filter =
+    /^Cortado filtered (\d+) bot replies or requests from the retrieved candidates\.( Direct search also excluded posts by @grok, @threadreaderapp, @bot\.)?$/m.exec(
+      intro,
+    );
+  check(
+    count && search && filter,
+    "Missing reply count, direct search coverage or bot filter evidence.",
+  );
+  check(
+    count[3] === (popular ? "by likes + replies + reposts + quotes" : "newest first") &&
+      search[1] === (popular ? "relevancy" : "recency") &&
+      Boolean(filter[2]) === popular,
+    "Incorrect reply sort or upstream bot exclusions.",
+  );
+  const stats = [search[0], filter[0]];
+  const times =
+    /^Direct candidate times range from (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z) to (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)\.$/m.exec(
+      intro,
+    );
+  if (times) stats.push(times[0]);
+  const publishing = /^The publishing post reports (\d+) replies\.$/m.exec(intro);
+  if (publishing) stats.push(publishing[0]);
+  const unverified = /^Could not verify (\d+) direct candidates during post lookup\.$/m.exec(intro);
+  if (unverified) stats.push(unverified[0]);
+  const coverage = stats.join(" ");
+  const eligible = Number(count[2]) - Number(unverified?.[1] ?? 0);
+  check(
+    Number(count[1]) === posts.length &&
+      posts.length === Math.min(limit, eligible) &&
+      Number(count[2]) + Number(filter[1]) === Number(search[2]),
+    `Inconsistent displayed, sampled or filtered reply counts. ${coverage}`,
+  );
+  check(posts.length > 0, `No eligible replies to the fixed post. ${coverage}`);
+  const ranks = [];
+  let previous = Infinity;
+  let previousDate = Infinity;
+  for (const post of posts) {
+    const { pathname } = new URL(post.url);
     check(
-      text.includes("X returned no visible direct replies."),
-      "Missing empty discussion result.",
+      !/^\/(?:grok|threadreaderapp|bot)\//i.test(pathname),
+      `A known bot account was returned. ${coverage}`,
+    );
+    check(!isBotRequest(post.body), `An explicit bot request was returned. ${coverage}`);
+    const id = pathname.split("/").at(-1);
+    const date = Date.parse(post.time);
+    check(Number.isFinite(date), "Missing reply creation time.");
+    if (times)
+      check(
+        date >= Date.parse(times[1]) && date <= Date.parse(times[2]),
+        "Displayed reply is outside the candidate time range.",
+      );
+    const score = popular ? replyScore(post.body) : undefined;
+    const rank = score ? score.total : date;
+    check(
+      rank < previous || (rank === previous && date <= previousDate),
+      `Displayed replies are out of order. ${coverage}`,
+    );
+    previous = rank;
+    previousDate = date;
+    ranks.push(
+      score ? `${id} (${score.likes} likes, ${score.total} interactions)` : `${id} (${post.time})`,
     );
   }
-  return `Visible replies: ${count[1]}.`;
+  return `${coverage} Displayed ${ranks.length} of ${count[2]} sampled after bot filtering: ${ranks.join(", ")}.`;
 }
 
 function verifyThread(text, posts) {
@@ -54,37 +163,59 @@ function verifyThread(text, posts) {
   const count =
     /^Showing ([1-9]\d*) connected post\(s\), oldest first\. Requested post: (\d+)\.$/m.exec(text);
   check(
-    count?.[2] === articleId &&
-      Number(count[1]) === posts.length &&
-      posts.some((post) => post.url === article),
-    "Missing requested post in author thread.",
+    count?.[2] === articleId && Number(count[1]) === posts.length,
+    "Incorrect author thread count or requested post.",
   );
-  return `Connected author posts: ${count[1]}.`;
+  const linked = posts.find(
+    (post) =>
+      post.kind === "Article" &&
+      /\(@addyosmani\)$/i.test(post.author) &&
+      post.body === `### ${articleTitle}`,
+  );
+  check(
+    linked && (linked.url === article || linked.url.startsWith("https://x.com/i/article/")),
+    "Missing the expected title-only Article with a public link, or the thread included its body or media.",
+  );
+  return `Connected author posts: ${count[1]}. Title-only Article: ${linked.url}.`;
 }
 
-const cases = [
-  {
-    name: "read_post",
-    args: { url: jack },
-    verify(text, posts) {
-      check(
-        posts[0]?.url === jack &&
-          text.includes("@jack") &&
-          text.includes("just setting up my twttr"),
-        "Missing expected @jack post text or permalink.",
-      );
-      return "@jack, just setting up my twttr.";
-    },
+const jackCase = {
+  name: "read_post",
+  args: { url: jack },
+  verify(_text, posts) {
+    const post = posts[0];
+    check(
+      post?.url === jack &&
+        /\(@jack\)$/i.test(post.author) &&
+        post.body.split("\n\n", 1)[0] === "just setting up my twttr",
+      "Missing expected @jack post text or permalink.",
+    );
+    return "@jack, just setting up my twttr.";
   },
+};
+
+const fullCases = [
+  jackCase,
   { name: "read_post", args: { url: article }, verify: verifyArticle },
+  {
+    name: "read_replies",
+    args: { url: article, sort: "popular", limit: 3 },
+    verify: verifyReplies,
+  },
   { name: "read_replies", args: { url: article, sort: "recent", limit: 3 }, verify: verifyReplies },
   { name: "read_thread", args: { url: article }, verify: verifyThread },
+];
+
+const deploymentCases = [
+  { ...jackCase, mode: "refresh", upstreamRequests: 1, cacheHits: 0 },
+  { ...jackCase, mode: "cache-only", upstreamRequests: 0, cacheHits: 1 },
 ];
 
 function toolFailure(text) {
   const knownErrors = [
     "The X API request timed out.",
     "The connection to the X API failed.",
+    "No fresh cached X API result is available for this read.",
     "The X request failed or timed out.",
     "X rejected the Worker's bearer token.",
     "X rate-limited this request. Try again later.",
@@ -105,28 +236,52 @@ function toolFailure(text) {
   return "Cortado returned a tool error.";
 }
 
-async function runCase(client, { name, args, verify }) {
+function caseLabel({ name, args, mode }) {
   const label = `${name} ${args.url}`;
+  if (mode) return `${label} (${mode})`;
+  return args.sort ? `${label} (sort=${args.sort})` : label;
+}
+
+async function runCase(client, test, refreshed) {
+  const { name, args, verify, mode } = test;
+  const label = caseLabel(test);
   let source = "not reported";
+  let counters = mode ? " Read counters not reported." : "";
   try {
-    const result = await client.callTool({ name, arguments: args }, { timeout: 120_000 });
+    const request = { name, arguments: args };
+    if (mode) request._meta = { [readModeKey]: mode };
+    const result = await client.callTool(request, { timeout: 120_000 });
+    const stats = result._meta?.[readStatsKey];
+    if (
+      mode &&
+      Number.isSafeInteger(stats?.upstreamRequests) &&
+      Number.isSafeInteger(stats?.cacheHits)
+    ) {
+      counters = ` upstreamRequests=${stats.upstreamRequests}, cacheHits=${stats.cacheHits}.`;
+    }
     const markdown = result.content?.find((item) => item.type === "text")?.text;
     check(typeof markdown === "string" && markdown.length > 0, "Missing text result.");
     check(!result.isError, toolFailure(markdown));
-    const header =
-      /^(?!>)[^\n]*?\[Post\]\((?<url>https:\/\/x\.com\/[\w/]+\/status\/\d+)\) {2}\/ {2}Source: (?<source>X API|FxTwitter)$/gm;
-    const posts = Array.from(markdown.matchAll(header), (match) => match.groups);
+    const posts = parsePosts(markdown);
     source = posts[0]?.source ?? "not reported";
-    if (name !== "read_post")
+    if (mode) {
+      check(source === "X API", "Expected an official X API result.");
+      check(
+        stats?.upstreamRequests === test.upstreamRequests && stats?.cacheHits === test.cacheHits,
+        `Expected upstreamRequests=${test.upstreamRequests}, cacheHits=${test.cacheHits}.`,
+      );
+      if (mode === "cache-only")
+        check(markdown === refreshed, "Cached Markdown differs from the refreshed post.");
+    } else if (name !== "read_post")
       check(
         posts.every((post) => post.source === "X API"),
         "Unexpected collection source.",
       );
-    const detail = verify(markdown, posts);
-    return `PASS ${label} — Source: ${source}. ${detail}`;
+    const detail = verify(markdown, posts, args);
+    return { line: `PASS ${label} — Source: ${source}.${counters} ${detail}`, markdown };
   } catch (error) {
     const reason = error instanceof SmokeFailure ? error.message : "MCP request failed.";
-    return `FAIL ${label} — Source: ${source}. ${reason}`;
+    return { line: `FAIL ${label} — Source: ${source}.${counters} ${reason}` };
   }
 }
 
@@ -149,6 +304,7 @@ function getEndpoint() {
 
 async function run() {
   const client = new Client({ name: "cortado-smoke", version: "1.0.0" });
+  const cases = process.argv.includes("--full") ? fullCases : deploymentCases;
   const lines = [];
   try {
     const endpoint = getEndpoint();
@@ -164,13 +320,22 @@ async function run() {
       requestInit: { redirect: "error", headers: { Authorization: `Bearer ${token}` } },
     });
     await client.connect(transport, { timeout: 30_000 });
-    for (const test of cases) lines.push(await runCase(client, test));
+    let refreshed;
+    for (const test of cases) {
+      if (test.mode === "cache-only" && !refreshed) {
+        lines.push(`SKIP ${caseLabel(test)} — The refresh did not pass.`);
+        continue;
+      }
+      const { line, markdown } = await runCase(client, test, refreshed);
+      lines.push(line);
+      if (test.mode === "refresh") refreshed = markdown;
+    }
   } catch (error) {
     const reason =
       error instanceof SmokeFailure
         ? error.message
         : "MCP connection or OAuth authorization failed.";
-    for (const { name, args } of cases) lines.push(`SKIP ${name} ${args.url} — ${reason}`);
+    for (const test of cases) lines.push(`SKIP ${caseLabel(test)} — ${reason}`);
   } finally {
     await client.close();
   }

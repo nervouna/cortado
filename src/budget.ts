@@ -1,5 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 
+type Admission = { id: string } | { reason: "invalid" | "paused" | "exhausted" };
+
 export class PaidBudget extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -9,6 +11,11 @@ export class PaidBudget extends DurableObject<Env> {
   }
 
   reserve(micros: number): string | null {
+    const admission = this.admit(micros);
+    return "id" in admission ? admission.id : null;
+  }
+
+  admit(micros: number): Admission {
     const cents = Number(this.env.DAILY_BUDGET_CENTS);
     const limit = cents * 10_000;
     if (
@@ -18,7 +25,7 @@ export class PaidBudget extends DurableObject<Env> {
       !Number.isSafeInteger(micros) ||
       micros <= 0
     )
-      return null;
+      return { reason: "invalid" };
     const day = new Date().toISOString().slice(0, 10);
     const sql = this.ctx.storage.sql;
     return this.ctx.storage.transactionSync(() => {
@@ -29,10 +36,11 @@ export class PaidBudget extends DurableObject<Env> {
           day,
         )
         .one();
-      if (exceeded || micros > limit - used) return null;
+      if (exceeded) return { reason: "paused" };
+      if (micros > limit - used) return { reason: "exhausted" };
       const id = crypto.randomUUID();
       sql.exec("INSERT INTO reservations VALUES (?, ?, ?, ?)", id, day, micros, micros);
-      return id;
+      return { id };
     });
   }
 
