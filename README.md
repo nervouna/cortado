@@ -76,6 +76,8 @@ Set the secrets in the ignored `.dev.vars` file when testing real sign-in or X r
 
 ## Deploy your own
 
+The [launch issue](https://github.com/nervouna/cortado/issues/1) tracks the first hosted deployment and the owner’s Claude and ChatGPT connection checks.
+
 1. Set `PUBLIC_ORIGIN` in [wrangler.jsonc](wrangler.jsonc) to the HTTPS origin for your Worker, without a trailing slash. The default uses `workers.dev`. For a custom domain, bind it to the Worker in Cloudflare and set `PUBLIC_ORIGIN` to that domain.
 2. Review `DAILY_BUDGET_CENTS` in the same file. The default is 200 US cents per UTC day. Set it to `0` to disable new paid reads. Cached results remain available.
 3. Sign in to the target Cloudflare account and deploy:
