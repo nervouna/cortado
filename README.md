@@ -95,6 +95,14 @@ The [launch issue](https://github.com/nervouna/cortado/issues/1) tracks the firs
 
 Run `npm run smoke` to repeat the live read and cache replay. To run the full five-case suite on demand, use `npm run smoke -- --full`. It also checks @addyosmani's Article, recent and popular replies, and the author's thread. Both modes use the same daily budget. The full suite can make multiple paid X calls on cache misses. The standalone command defaults to the Cortado endpoint above. Set `CORTADO_MCP_URL` for another deployment or a custom domain. In a terminal, open the printed loopback address on the same machine and authorize with the owner password. For a noninteractive run, supply a current Cortado OAuth access token for that endpoint in `CORTADO_MCP_ACCESS_TOKEN`. Use `npm run smoke -- --report-pr` to post a repeated check. GitHub receives only the per-case results.
 
+## Diagnose X reads
+
+In [Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/), filter by the Worker name and the message `X API request rejected`. Check the endpoint, status, response format, recognized [X problem types](https://docs.x.com/openapi.json) and numeric codes. The `signals` field lists keyword matches that can help interpret an error. A value of `none` means no known signal matched. `cloudflareChallenge` checks the [challenge header](https://developers.cloudflare.com/cloudflare-challenges/challenge-types/challenge-pages/detect-response/). `xTransaction` records whether the response included a transaction header.
+
+Use `problemTypes` to distinguish causes within a broad Cortado error kind. For HTTP 403 with `spend-cap-reached`, check the [X spending limit](https://docs.x.com/x-api/getting-started/pricing#spending-limits) for the current billing cycle. Changing Cortado's daily budget or reconnecting the MCP client cannot reset that limit.
+
+For connection and timeout errors, filter by `X API transport failure`. Cortado logs a fixed category for the exception and omits its free-form message. Both events omit request URLs, search terms, identifiers, credentials and raw response bodies. The Worker disables invocation logs and traces and redacts URL query strings. A cached read can complete without producing either event.
+
 ## Contributing and license
 
 For bug reports, patches, and test fixtures, see the [contribution guide](CONTRIBUTING.md). The server code is available under the [MIT License](LICENSE). Posts, Articles, and media belong to their respective rights holders.

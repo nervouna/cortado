@@ -8,6 +8,7 @@ import {
 import { fields, items, normalizePosts, type Post, str } from "./content.js";
 import { fallbackCacheKey } from "./fallback.js";
 import { USER_AGENT } from "./meta.js";
+import { rejectionDetails } from "./x-diagnostics.js";
 
 type ErrorKind =
   | "unavailable"
@@ -150,14 +151,6 @@ async function cacheKey(url: URL): Promise<string> {
   return `x:v1:${hash}`;
 }
 
-function logField(text: string, token: string): string {
-  return text
-    .replaceAll(token, "[redacted]")
-    .replace(/\bBearer\s+\S+|\S*[/?]\S*/gi, "[redacted]")
-    .replace(/\s+/g, " ")
-    .slice(0, 300);
-}
-
 export class XApi {
   readonly readStats = { upstreamRequests: 0, cacheHits: 0 };
   readonly usedPostIds = new Set<string>();
@@ -291,6 +284,8 @@ export class XApi {
     }
     let response: Response;
     let body: unknown;
+    let nonJson = "";
+    const endpoint = lookup ? "lookup" : path.endsWith("/all") ? "archive-search" : "recent-search";
     try {
       const fetcher = this.fetcher;
       this.readStats.upstreamRequests++;
@@ -299,18 +294,20 @@ export class XApi {
         signal: AbortSignal.timeout(12_000),
         redirect: "manual",
       });
-      body = await response.json().catch((error: unknown) => {
-        if (error instanceof SyntaxError) return null;
-        throw error;
-      });
+      const text = await response.text();
+      try {
+        body = JSON.parse(text);
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        nonJson = text;
+      }
     } catch (cause) {
-      const error = fields(cause);
-      const name = str(error.name) || "UnknownError";
-      const message = str(error.message) || "No error message";
-      console.error("X API transport failure", {
+      const name = str(fields(cause).name);
+      console.error({
+        message: "X API transport failure",
         host: url.host,
-        name: logField(name, this.env.X_BEARER_TOKEN),
-        message: logField(message, this.env.X_BEARER_TOKEN),
+        endpoint,
+        name: ["TimeoutError", "AbortError", "TypeError"].includes(name) ? name : "UnknownError",
       });
       if (name === "TimeoutError")
         throw new XReadError("temporary", "The X API request timed out.");
@@ -321,10 +318,13 @@ export class XApi {
     const data = Array.isArray(payload.data) ? payload.data : payload.data ? [payload.data] : [];
     if (!response.ok || (data.length === 0 && errors.length > 0)) {
       const error = failure(response.status, payload, lookup);
-      console.error("X API request rejected", {
+      console.error({
+        message: "X API request rejected",
         host: url.host,
+        endpoint,
         status: response.status,
         kind: error.kind,
+        ...rejectionDetails(response, body, nonJson),
       });
       if (error.kind === "unavailable") {
         await this.cacheUnavailable(key, path, error.message);

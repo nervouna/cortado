@@ -5,6 +5,11 @@
   "compatibility_date": "2026-11-01",
   "compatibility_flags": ["global_fetch_strictly_public"],
   "workers_dev": true,
+  "observability": {
+    "redact_query_string": true,
+    "logs": { "enabled": true, "invocation_logs": false },
+    "traces": { "enabled": false }
+  },
   "vars": {
     "PUBLIC_ORIGIN": "https://cortado.damao-labs.workers.dev",
     "DAILY_BUDGET_CENTS": "500"

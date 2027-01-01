@@ -62,10 +62,11 @@ it.each([
       kind: "temporary",
       message: "The connection to the X API failed.",
     });
-    expect(log).toHaveBeenCalledWith("X API transport failure", {
+    expect(log).toHaveBeenCalledExactlyOnceWith({
+      message: "X API transport failure",
       host: "api.x.com",
+      endpoint: "lookup",
       name: "TypeError",
-      message: "connection closed [redacted] [redacted]",
     });
     const budget = env.PAID_BUDGET.getByName("x-reads");
     expect(await budget.reserve(dailyBudgetMicros - reserved + 1)).toBeNull();
@@ -115,10 +116,25 @@ it("reports and logs a timeout while reading the response", async () => {
     kind: "temporary",
     message: "The X API request timed out.",
   });
-  expect(log).toHaveBeenCalledWith("X API transport failure", {
+  expect(log).toHaveBeenCalledExactlyOnceWith({
+    message: "X API transport failure",
     host: "api.x.com",
+    endpoint: "lookup",
     name: "TimeoutError",
-    message: "operation timed out",
+  });
+});
+
+it("discards arbitrary transport exception names and messages", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  const api = new XApi(env, async () => {
+    throw Object.assign(new Error("private text"), { name: env.X_BEARER_TOKEN });
+  });
+  await expect(api.lookup("20")).rejects.toMatchObject({ kind: "temporary" });
+  expect(log).toHaveBeenCalledExactlyOnceWith({
+    message: "X API transport failure",
+    host: "api.x.com",
+    endpoint: "lookup",
+    name: "UnknownError",
   });
 });
 
@@ -263,26 +279,142 @@ it("pauses paid reads when X returns unrequested expansions for a full candidate
 });
 
 it.each([
-  [404, "Resource not found", "unavailable"],
-  [200, "https://api.x.com/2/problems/resource-not-found", "unavailable"],
-  [403, "https://api.x.com/2/problems/not-authorized-for-resource", "unavailable"],
-  [403, "not enrolled", "access"],
-  [402, "CreditsDepleted", "budget"],
-  [429, "Too Many Requests", "temporary"],
-  [401, "Unauthorized", "configuration"],
-] as const)("classifies %i %s as %s", async (status, type, kind) => {
+  [404, "Resource not found", "unavailable", "none"],
+  [200, "https://api.x.com/2/problems/resource-not-found", "unavailable", "none"],
+  [403, "https://api.x.com/2/problems/not-authorized-for-resource", "unavailable", "none"],
+  [403, "not enrolled", "access", "not-enrolled"],
+  [402, "CreditsDepleted", "budget", "credits"],
+  [429, "Too Many Requests", "temporary", "rate-limit"],
+  [401, "Unauthorized", "configuration", "restricted"],
+] as const)("classifies %i %s as %s", async (status, type, kind, signals) => {
   const log = vi.spyOn(console, "error").mockImplementation(() => {});
   const fetcher = vi
     .fn<typeof fetch>()
     .mockImplementation(async () => Response.json({ errors: [{ type }] }, { status }));
   const api = new XApi(env, fetcher);
   await expect(api.lookup("20")).rejects.toMatchObject({ kind });
-  expect(log).toHaveBeenCalledWith("X API request rejected", { host: "api.x.com", status, kind });
+  expect(log).toHaveBeenCalledExactlyOnceWith({
+    message: "X API request rejected",
+    host: "api.x.com",
+    endpoint: "lookup",
+    status,
+    kind,
+    format: "json",
+    errorFields: "type",
+    problemTypes: type.startsWith("https://") ? type.split("/").at(-1) : "none",
+    codes: "none",
+    signals,
+    cloudflareChallenge: false,
+    xTransaction: false,
+  });
   if (kind === "unavailable") {
     await expect(api.lookup("20")).rejects.toMatchObject({ kind });
     expect(fetcher).toHaveBeenCalledTimes(1);
   }
 });
+
+it("records only known X diagnostics across top-level and nested errors", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  const api = new XApi(env, async () =>
+    Response.json(
+      {
+        type: "https://api.x.com/2/problems/client-forbidden",
+        detail: `Client IP not allowed: 192.0.2.1\nBearer ${env.X_BEARER_TOKEN}`,
+        errors: [
+          { code: 453, message: "Access level restricted for @private" },
+          { code: 453, type: "https://example.org/private", detail: "Query: private text" },
+          { code: 123456789, type: env.X_BEARER_TOKEN, value: "private post" },
+        ],
+      },
+      { status: 403, headers: { "x-transaction-id": "private-id", "set-cookie": "private" } },
+    ),
+  );
+  await expect(api.search("private search", { archive: true })).rejects.toMatchObject({
+    kind: "access",
+    message: "The X app lacks permission for this endpoint or network.",
+  });
+  expect(log).toHaveBeenCalledExactlyOnceWith({
+    message: "X API request rejected",
+    host: "api.x.com",
+    endpoint: "archive-search",
+    status: 403,
+    kind: "access",
+    format: "json",
+    errorFields: "type,detail,message,code",
+    problemTypes: "client-forbidden",
+    codes: "453",
+    signals: "ip-allowlist,access-level,permissions,restricted",
+    cloudflareChallenge: false,
+    xTransaction: true,
+  });
+});
+
+it("recognizes spend caps and nested string error codes without copying account data", async () => {
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  const api = new XApi(env, async () =>
+    Response.json(
+      {
+        type: "https://api.x.com/2/problems/spend-cap-reached",
+        detail: "Spend cap reached for payer 123456.",
+        error: { code: "453", message: "private" },
+      },
+      { status: 403 },
+    ),
+  );
+  await expect(api.lookup("20")).rejects.toMatchObject({ kind: "access" });
+  expect(log).toHaveBeenCalledExactlyOnceWith({
+    message: "X API request rejected",
+    host: "api.x.com",
+    endpoint: "lookup",
+    status: 403,
+    kind: "access",
+    format: "json",
+    errorFields: "type,detail,error,message,code",
+    problemTypes: "spend-cap-reached",
+    codes: "453",
+    signals: "spend-cap,billing",
+    cloudflareChallenge: false,
+    xTransaction: false,
+  });
+});
+
+it.each([
+  ["<html>Just a moment... private content</html>", "html", "challenge"],
+  ["Access denied: @private", "other", "blocked"],
+  ["", "empty", "none"],
+] as const)(
+  "identifies non-JSON rejections without logging the body (%s)",
+  async (body, format, signals) => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const api = new XApi(
+      env,
+      async () =>
+        new Response(body, {
+          status: 403,
+          headers: format === "html" ? { "cf-mitigated": "challenge" } : {},
+        }),
+    );
+    await expect(api.search("private search", { archive: false })).rejects.toMatchObject({
+      kind: "access",
+      message:
+        "X denied this request. The post may be protected or this app may lack access to the endpoint.",
+    });
+    expect(log).toHaveBeenCalledExactlyOnceWith({
+      message: "X API request rejected",
+      host: "api.x.com",
+      endpoint: "recent-search",
+      status: 403,
+      kind: "access",
+      format,
+      errorFields: "none",
+      problemTypes: "none",
+      codes: "none",
+      signals,
+      cloudflareChallenge: format === "html",
+      xTransaction: false,
+    });
+  },
+);
 
 it("pauses paid reads when a response exceeds the modeled expansion bound", async () => {
   const fetcher = vi.fn<typeof fetch>().mockImplementation(async () =>
